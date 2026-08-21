@@ -62,6 +62,14 @@ def test_native_agent_session_ingest_and_deduplicate():
         second = client.post("/api/agent/events", json=batch)
         assert first.json()["accepted"] == 1
         assert second.json()["duplicates"] == 1
+        triage_before = client.get(f"/api/analyses/{analysis_id}/triage").json()
+        follow_up = {"session_id": session_id, "events": [{
+            "event_id": "event-2", "timestamp": now, "category": "file", "action": "write",
+            "process_id": 4242, "process_name": "example.exe", "path": "C:\\Lab\\notes.txt",
+        }]}
+        assert client.post("/api/agent/events", json=follow_up).json()["accepted"] == 1
+        triage_after = client.get(f"/api/analyses/{analysis_id}/triage").json()
+        assert triage_after["raw_event_count"] == triage_before["raw_event_count"] + 1
         processes = client.get(f"/api/analyses/{analysis_id}/processes").json()
         assert processes[0]["pid"] == 4242
         assert processes[0]["command_line"] == "example.exe --benign-test"

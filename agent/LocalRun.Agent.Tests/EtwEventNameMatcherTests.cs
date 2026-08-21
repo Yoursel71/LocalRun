@@ -30,7 +30,10 @@ public sealed class EtwEventNameMatcherTests
         { "UdpIp/RecvIPV6", "network", "receive" },
         { "Image/Load", "image", "load" },
         { "Image/DCStart", "image", "load" },
-        { "Registry/SetValue", "registry", "inspect" },
+        { "Registry/Create", "registry", "create" },
+        { "Registry/SetValue", "registry", "modify" },
+        { "Registry/Delete", "registry", "delete" },
+        { "Registry/DeleteValue", "registry", "delete" },
     };
 
     [Theory]
@@ -48,6 +51,9 @@ public sealed class EtwEventNameMatcherTests
     {
         Assert.Equal("network", EtwEventNameMatcher.MatchKernelEvent("tcpip/connectipv6")?.Category);
         Assert.Null(EtwEventNameMatcher.MatchKernelEvent("DiskIO/Read"));
+        Assert.Null(EtwEventNameMatcher.MatchKernelEvent("Registry/KCBCreate"));
+        Assert.Null(EtwEventNameMatcher.MatchKernelEvent("Registry/Open"));
+        Assert.Null(EtwEventNameMatcher.MatchKernelEvent("Registry/QueryValue"));
         Assert.Null(EtwEventNameMatcher.MatchKernelEvent(null));
     }
 

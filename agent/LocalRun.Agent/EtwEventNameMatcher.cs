@@ -29,16 +29,17 @@ internal static class EtwEventNameMatcher
         ["UdpIp/RecvIPV6"] = new("network", "receive"),
         ["Image/Load"] = new("image", "load"),
         ["Image/DCStart"] = new("image", "load"),
+        ["Registry/Create"] = new("registry", "create"),
+        ["Registry/SetValue"] = new("registry", "modify"),
+        ["Registry/Delete"] = new("registry", "delete"),
+        ["Registry/DeleteValue"] = new("registry", "delete"),
     };
 
     public static EtwEventMatch? MatchKernelEvent(string? eventName)
     {
         if (string.IsNullOrWhiteSpace(eventName)) return null;
         var normalized = eventName.Trim();
-        if (KernelEvents.TryGetValue(normalized, out var match)) return match;
-        if (normalized.StartsWith("Registry/", StringComparison.OrdinalIgnoreCase))
-            return new EtwEventMatch("registry", "inspect");
-        return null;
+        return KernelEvents.TryGetValue(normalized, out var match) ? match : null;
     }
 
     public static bool IsDnsQueryEvent(string? eventName, int eventId)

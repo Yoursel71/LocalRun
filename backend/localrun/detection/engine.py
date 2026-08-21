@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timezone
-from threading import RLock
+import os
+from threading import Lock, RLock
+from time import perf_counter
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import NormalizedEvent
@@ -26,8 +28,32 @@ class DetectionResult:
     normalized_event_count: int
 
 
-_cache: dict[int, tuple[tuple[int, int], DetectionResult]] = {}
+_cache: dict[int, tuple[int, DetectionResult]] = {}
 _cache_lock = RLock()
+_analysis_locks: dict[int, Lock] = {}
+
+
+def _event_generation(db: Session, analysis_id: int) -> int:
+    # Events are append-only. The latest ID therefore changes for every ingest
+    # without requiring COUNT(*) to scan a large analysis on cache hits.
+    maximum = db.scalar(
+        select(func.max(NormalizedEvent.id)).where(
+            NormalizedEvent.analysis_id == analysis_id
+        )
+    )
+    return int(maximum or 0)
+
+
+def _analysis_lock(analysis_id: int) -> Lock:
+    with _cache_lock:
+        return _analysis_locks.setdefault(analysis_id, Lock())
+
+
+def _perf_log(started: float, cache_hit: bool) -> None:
+    if os.getenv("LOCALRUN_PERF_LOG", "").lower() not in {"1", "true", "yes", "on"}:
+        return
+    elapsed = (perf_counter() - started) * 1000
+    print(f"[perf] triage analyze: {elapsed:.0f}ms cache={'hit' if cache_hit else 'miss'}")
 
 
 def _bucket(event: NormalizedEvent) -> int:
@@ -100,26 +126,62 @@ def _ioc_rows(events: list[NormalizedEvent], findings: list[Finding], risks: lis
     return sorted(result, key=lambda row: (-SEVERITY_ORDER[row["risk_level"]], row["type"], row["value"].lower()))
 
 
-def analyze(db: Session, analysis_id: int) -> DetectionResult:
-    count, maximum = db.execute(select(func.count(NormalizedEvent.id), func.max(NormalizedEvent.id)).where(NormalizedEvent.analysis_id == analysis_id)).one()
-    signature = (int(count or 0), int(maximum or 0))
+def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionResult, bool]:
+    started = perf_counter()
+    generation = _event_generation(db, analysis_id)
     with _cache_lock:
         cached = _cache.get(analysis_id)
-        if cached and cached[0] == signature:
-            return cached[1]
+        if cached and cached[0] == generation:
+            _perf_log(started, True)
+            return cached[1], True
 
-    raw = list(db.scalars(select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id).order_by(NormalizedEvent.timestamp, NormalizedEvent.id)).all())
-    events = normalize_for_detection(raw)
-    atomic = evaluate_rules(events)
-    findings, chains = correlate(events, atomic)
-    process_risks = score_processes(events, findings)
-    iocs = _ioc_rows(events, findings, process_risks)
-    persistence_count = sum(item.category == "persistence" for item in findings)
-    network_indicators = len({(event.dst_ip, event.dst_port, event.domain) for event in events if event.category == "network" or event.domain})
-    verdict = score_verdict(findings, chains, process_risks, persistence_count=persistence_count, network_indicators=network_indicators, ioc_count=len(iocs))
-    result = DetectionResult(findings, chains, process_risks, verdict, iocs, len(raw), len(events))
-    with _cache_lock:
-        _cache[analysis_id] = (signature, result)
-        if len(_cache) > 32:
-            _cache.pop(next(iter(_cache)))
-    return result
+    # Only one request computes a generation. Concurrent legacy endpoints wait
+    # and reuse that result instead of scanning the same analysis in parallel.
+    with _analysis_lock(analysis_id):
+        generation = _event_generation(db, analysis_id)
+        with _cache_lock:
+            cached = _cache.get(analysis_id)
+            if cached and cached[0] == generation:
+                _perf_log(started, True)
+                return cached[1], True
+
+        detail = func.lower(func.coalesce(NormalizedEvent.detail, ""))
+        low_value_registry = (
+            (NormalizedEvent.category == "registry")
+            & or_(
+                detail.like("%kcbcreate%"), detail.like("%kcbdelete%"),
+                detail.like("%registry/open%"), detail.like("%registry/query%"),
+                detail.like("%registry/enumerate%"),
+            )
+        )
+        raw = list(db.scalars(
+            select(NormalizedEvent).where(
+                NormalizedEvent.analysis_id == analysis_id,
+                ~low_value_registry,
+            ).order_by(NormalizedEvent.timestamp, NormalizedEvent.id)
+        ).all())
+        raw_event_count = db.scalar(
+            select(func.count(NormalizedEvent.id)).where(
+                NormalizedEvent.analysis_id == analysis_id
+            )
+        ) or 0
+        events = normalize_for_detection(raw)
+        atomic = evaluate_rules(events)
+        findings, chains = correlate(events, atomic)
+        process_risks = score_processes(events, findings)
+        iocs = _ioc_rows(events, findings, process_risks)
+        persistence_count = sum(item.category == "persistence" for item in findings)
+        network_indicators = len({(event.dst_ip, event.dst_port, event.domain) for event in events if event.category == "network" or event.domain})
+        verdict = score_verdict(findings, chains, process_risks, persistence_count=persistence_count, network_indicators=network_indicators, ioc_count=len(iocs))
+        result = DetectionResult(findings, chains, process_risks, verdict, iocs, raw_event_count, len(events))
+        with _cache_lock:
+            _cache[analysis_id] = (generation, result)
+            if len(_cache) > 32:
+                oldest = next(iter(_cache))
+                _cache.pop(oldest)
+        _perf_log(started, False)
+        return result, False
+
+
+def analyze(db: Session, analysis_id: int) -> DetectionResult:
+    return analyze_with_cache_status(db, analysis_id)[0]

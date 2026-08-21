@@ -7,6 +7,8 @@ import tempfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
+from time import monotonic, perf_counter
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
@@ -18,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from .db import SessionLocal, init_db
 from .detection import analyze
+from .detection.engine import analyze_with_cache_status
 from .ingest import parse_autoruns_csv, parse_fakenet_log, parse_pcap, parse_procmon_csv, parse_regshot_diff, parse_sysmon_evtx
 from .models import AgentSession, Analysis, LabContext, NormalizedEvent
 from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport
@@ -26,6 +29,17 @@ from .service import store_agent_events, store_analysis
 
 MAX_UPLOAD = 500 * 1024 * 1024
 PARSERS = {".evtx": parse_sysmon_evtx, ".pcap": parse_pcap, ".pcapng": parse_pcap}
+PERF_LOG_ENABLED = os.getenv("LOCALRUN_PERF_LOG", "").lower() in {"1", "true", "yes", "on"}
+SUMMARY_CACHE_SECONDS = 8.0
+_summary_cache: dict[tuple[int, bool], tuple[float, dict]] = {}
+_summary_cache_lock = RLock()
+
+
+def _perf_log(name: str, started: float, *, cache_hit: bool | None = None) -> None:
+    if not PERF_LOG_ENABLED:
+        return
+    suffix = "" if cache_hit is None else f" cache={'hit' if cache_hit else 'miss'}"
+    print(f"[perf] {name}: {(perf_counter() - started) * 1000:.0f}ms{suffix}")
 
 
 def _parser_for(path: Path):
@@ -195,14 +209,23 @@ def events(
     category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry"] | None = None,
     search: str | None = None,
     process_pid: int | None = Query(default=None, ge=1),
+    after_id: int | None = Query(default=None, ge=0),
+    before_id: int | None = Query(default=None, ge=1),
     limit: int = Query(1000, ge=1, le=5000),
 ):
+    started = perf_counter()
     _analysis_or_404(db, analysis_id)
+    if after_id is not None and before_id is not None:
+        raise HTTPException(422, "after_id and before_id cannot be combined")
     query = select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id)
     if category:
         query = query.where(NormalizedEvent.category == category)
     if process_pid:
         query = query.where(NormalizedEvent.process_pid == process_pid)
+    if after_id is not None:
+        query = query.where(NormalizedEvent.id > after_id)
+    if before_id is not None:
+        query = query.where(NormalizedEvent.id < before_id)
     if search:
         needle = f"%{search}%"
         query = query.where(or_(
@@ -210,33 +233,73 @@ def events(
             NormalizedEvent.detail.like(needle), NormalizedEvent.domain.like(needle),
             NormalizedEvent.dst_ip.like(needle),
         ))
-    rows = db.scalars(query.order_by(NormalizedEvent.timestamp.desc()).limit(limit)).all()
-    return list(reversed(rows))
+    if after_id is not None:
+        rows = list(db.scalars(query.order_by(NormalizedEvent.id).limit(limit)).all())
+    else:
+        rows = list(reversed(db.scalars(query.order_by(NormalizedEvent.id.desc()).limit(limit)).all()))
+    _perf_log("events", started)
+    return rows
 
 
 @app.get("/api/analyses/{analysis_id}/summary")
-def summary(analysis_id: int, db: Db):
+def summary(analysis_id: int, db: Db, compact: bool = False):
+    started = perf_counter()
     _analysis_or_404(db, analysis_id)
+    cache_key = (analysis_id, compact)
+    with _summary_cache_lock:
+        cached = _summary_cache.get(cache_key)
+        if cached and cached[0] > monotonic():
+            _perf_log("summary", started, cache_hit=True)
+            return cached[1]
     condition = NormalizedEvent.analysis_id == analysis_id
     total, first_event, last_event = db.execute(select(
         func.count(NormalizedEvent.id), func.min(NormalizedEvent.timestamp), func.max(NormalizedEvent.timestamp),
     ).where(condition)).one()
     categories = dict(db.execute(select(NormalizedEvent.category, func.count(NormalizedEvent.id)).where(condition).group_by(NormalizedEvent.category)).all())
     sources = dict(db.execute(select(NormalizedEvent.source, func.count(NormalizedEvent.id)).where(condition).group_by(NormalizedEvent.source)).all())
-    domains = sorted(db.scalars(select(NormalizedEvent.domain).where(condition, NormalizedEvent.domain.is_not(None)).distinct()).all())
-    src_ips = set(db.scalars(select(NormalizedEvent.src_ip).where(condition, NormalizedEvent.src_ip.is_not(None)).distinct()).all())
-    dst_ips = set(db.scalars(select(NormalizedEvent.dst_ip).where(condition, NormalizedEvent.dst_ip.is_not(None)).distinct()).all())
-    ports = sorted(db.scalars(select(NormalizedEvent.dst_port).where(condition, NormalizedEvent.dst_port.is_not(None)).distinct()).all())
-    hashes = sorted({digest for column in (NormalizedEvent.md5, NormalizedEvent.sha1, NormalizedEvent.sha256) for digest in db.scalars(select(column).where(condition, column.is_not(None)).distinct()).all()})
+    domains: list[str] = []
+    src_ips: set[str] = set()
+    dst_ips: set[str] = set()
+    ports: list[int] = []
+    hashes: list[str] = []
+    if not compact:
+        domains = sorted(db.scalars(select(NormalizedEvent.domain).where(condition, NormalizedEvent.domain.is_not(None)).distinct()).all())
+        src_ips = set(db.scalars(select(NormalizedEvent.src_ip).where(condition, NormalizedEvent.src_ip.is_not(None)).distinct()).all())
+        dst_ips = set(db.scalars(select(NormalizedEvent.dst_ip).where(condition, NormalizedEvent.dst_ip.is_not(None)).distinct()).all())
+        ports = sorted(db.scalars(select(NormalizedEvent.dst_port).where(condition, NormalizedEvent.dst_port.is_not(None)).distinct()).all())
+        hashes = sorted({digest for column in (NormalizedEvent.md5, NormalizedEvent.sha1, NormalizedEvent.sha256) for digest in db.scalars(select(column).where(condition, column.is_not(None)).distinct()).all()})
     files_changed = db.scalar(select(func.count(NormalizedEvent.id)).where(condition, NormalizedEvent.category == "file", NormalizedEvent.action.in_(["create", "modify", "write", "rename", "delete"]))) or 0
     processes_count = db.scalar(select(func.count(func.distinct(NormalizedEvent.process_pid))).where(condition, NormalizedEvent.category == "process", NormalizedEvent.process_pid.is_not(None))) or 0
     connections = db.scalar(select(func.count(NormalizedEvent.id)).where(condition, NormalizedEvent.category == "network")) or 0
-    return {
+    result = {
         "total_events": total, "categories": categories, "domains": domains, "ips": sorted(src_ips | dst_ips),
         "ports": ports, "hashes": hashes, "files_changed": files_changed,
         "processes": processes_count, "connections": connections,
         "sources": sources,
         "first_event": first_event, "last_event": last_event,
+    }
+    with _summary_cache_lock:
+        _summary_cache[cache_key] = (monotonic() + SUMMARY_CACHE_SECONDS, result)
+        if len(_summary_cache) > 64:
+            _summary_cache.pop(next(iter(_summary_cache)))
+    _perf_log("summary", started, cache_hit=False)
+    return result
+
+
+@app.get("/api/analyses/{analysis_id}/triage")
+def triage(analysis_id: int, db: Db, finding_limit: int = Query(1000, ge=1, le=5000)):
+    _analysis_or_404(db, analysis_id)
+    result, cache_hit = analyze_with_cache_status(db, analysis_id)
+    return {
+        "findings": [item.as_dict() for item in result.findings[:finding_limit]],
+        "finding_total": len(result.findings),
+        "verdict": {**result.verdict.as_dict(), "raw_event_count": result.raw_event_count, "normalized_event_count": result.normalized_event_count},
+        "chains": [item.as_dict() for item in result.chains[:1000]],
+        "process_risks": [item.as_dict() for item in result.process_risks[:5000]],
+        "iocs": result.iocs[:2000],
+        "raw_event_count": result.raw_event_count,
+        "normalized_event_count": result.normalized_event_count,
+        "cache_hit": cache_hit,
     }
 
 

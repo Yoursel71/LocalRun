@@ -41,18 +41,20 @@ import type {
   Category,
   Event,
   Finding,
-  FindingsResponse,
   IOC,
   LabContext,
   Process,
   ProcessRisk,
   Severity,
   Summary,
+  TriageResponse,
   Verdict,
   View,
 } from "./types";
 
 const API = "/api";
+const MAX_CLIENT_EVENTS = 3000;
+const MAX_RENDERED_EVENTS = 750;
 const nav: {
   id: View;
   label: string;
@@ -127,6 +129,40 @@ function targetOf(event: Event) {
     : event.target || event.process_path || event.detail || "—";
 }
 
+function mergeRecentEvents(current: Event[], incoming: Event[]) {
+  const merged = new Map(current.map((event) => [event.id, event]));
+  incoming.forEach((event) => merged.set(event.id, event));
+  return [...merged.values()]
+    .sort((left, right) => left.id - right.id)
+    .slice(-MAX_CLIENT_EVENTS);
+}
+
+function isLowValueRegistryEvent(event: Event) {
+  if (event.category !== "registry") return false;
+  const text = `${event.action} ${event.detail || ""}`.toLowerCase();
+  return [
+    "kcbcreate",
+    "kcbdelete",
+    "registry/open",
+    "registry/query",
+    "registry/enumerate",
+  ].some((value) => text.includes(value));
+}
+
+function normalizeInvestigationEvents(events: Event[], rawRegistry: boolean) {
+  if (rawRegistry) return events;
+  const lastSeen = new Map<string, number>();
+  return events.filter((event) => {
+    if (event.category !== "registry") return true;
+    if (isLowValueRegistryEvent(event)) return false;
+    const key = `${event.action}|${event.process_pid}|${event.target}|${event.detail}`;
+    const timestamp = new Date(event.timestamp).getTime();
+    const previous = lastSeen.get(key);
+    lastSeen.set(key, timestamp);
+    return previous === undefined || timestamp - previous > 1000;
+  });
+}
+
 export default function App() {
   const [analyses, setAnalyses] = useState<Analysis[]>([]),
     [analysisId, setAnalysisId] = useState<number | null>(null);
@@ -139,6 +175,7 @@ export default function App() {
       null,
     );
   const [findings, setFindings] = useState<Finding[]>([]),
+    [findingTotal, setFindingTotal] = useState(0),
     [chains, setChains] = useState<BehaviorChain[]>([]),
     [risks, setRisks] = useState<ProcessRisk[]>([]),
     [verdict, setVerdict] = useState<Verdict | null>(null),
@@ -147,6 +184,7 @@ export default function App() {
     [source, setSource] = useState("all"),
     [query, setQuery] = useState(""),
     [processPid, setProcessPid] = useState<number | null>(null),
+    [registryRaw, setRegistryRaw] = useState(false),
     [timelineSeverity, setTimelineSeverity] = useState<Severity | "all">("all");
   const deferredQuery = useDeferredValue(query),
     [selectedEvent, setSelectedEvent] = useState<Event | null>(null),
@@ -154,11 +192,15 @@ export default function App() {
   const [loading, setLoading] = useState(true),
     [uploading, setUploading] = useState(false),
     [error, setError] = useState(""),
-    [reload, setReload] = useState(0),
+    [eventReload, setEventReload] = useState(0),
+    [summaryReload, setSummaryReload] = useState(0),
+    [captureReload, setCaptureReload] = useState(0),
+    [labReload, setLabReload] = useState(0),
     [triageReload, setTriageReload] = useState(0);
   const logInput = useRef<HTMLInputElement>(null),
     contextInput = useRef<HTMLInputElement>(null),
-    loadedAnalysis = useRef<number | null>(null);
+    eventAnalysis = useRef<number | null>(null),
+    lastEventId = useRef(0);
   const category = nav.find((item) => item.id === view)?.category;
 
   useEffect(() => {
@@ -181,77 +223,129 @@ export default function App() {
 
   useEffect(() => {
     if (!analysisId) return;
-    if (loadedAnalysis.current !== analysisId) setLoading(true);
+    const initial = eventAnalysis.current !== analysisId;
+    if (initial) {
+      setLoading(true);
+      setEvents([]);
+      lastEventId.current = 0;
+      setRegistryRaw(false);
+    }
     setSelectedEvent(null);
-    const params = new URLSearchParams();
-    if (category) params.set("category", category);
-    if (deferredQuery.trim()) params.set("search", deferredQuery.trim());
-    if (processPid) params.set("process_pid", String(processPid));
-    const suffix = params.size ? `?${params}` : "";
-    Promise.all([
-      fetchJSON<Event[]>(`${API}/analyses/${analysisId}/events${suffix}`),
-      fetchJSON<Summary>(`${API}/analyses/${analysisId}/summary`),
-      fetchJSON<Process[]>(`${API}/analyses/${analysisId}/processes`),
-      fetchJSON<LabContext>(`${API}/analyses/${analysisId}/lab-context`),
-      fetchJSON<CaptureStatus>(`${API}/analyses/${analysisId}/capture`),
-    ])
-      .then(([eventData, summaryData, processData, labData, captureData]) => {
-        setEvents(eventData);
-        setSummary(summaryData);
-        setProcesses(processData);
-        setLab(labData);
-        setCapture(captureData);
+    const controller = new AbortController();
+    const params = new URLSearchParams({
+      limit: initial ? "2000" : "5000",
+    });
+    if (!initial && lastEventId.current)
+      params.set("after_id", String(lastEventId.current));
+    fetchJSON<Event[]>(`${API}/analyses/${analysisId}/events?${params}`, {
+      signal: controller.signal,
+    })
+      .then((eventData) => {
+        if (initial) {
+          setEvents(eventData.slice(-MAX_CLIENT_EVENTS));
+          eventAnalysis.current = analysisId;
+        } else {
+          setEvents((current) => mergeRecentEvents(current, eventData));
+        }
+        if (eventData.length)
+          lastEventId.current = Math.max(
+            lastEventId.current,
+            ...eventData.map((event) => event.id),
+          );
         setError("");
-        loadedAnalysis.current = analysisId;
       })
-      .catch((e) => setError(e.message))
+      .catch((e) => {
+        if (e.name !== "AbortError") setError(e.message);
+      })
       .finally(() => setLoading(false));
-  }, [analysisId, category, deferredQuery, processPid, reload]);
+    return () => controller.abort();
+  }, [analysisId, eventReload]);
 
   useEffect(() => {
     if (!analysisId) return;
     Promise.all([
-      fetchJSON<FindingsResponse>(
-        `${API}/analyses/${analysisId}/findings?limit=1000`,
-      ),
-      fetchJSON<Verdict>(`${API}/analyses/${analysisId}/verdict`),
-      fetchJSON<BehaviorChain[]>(`${API}/analyses/${analysisId}/chains`),
-      fetchJSON<ProcessRisk[]>(`${API}/analyses/${analysisId}/process-risk`),
-      fetchJSON<IOC[]>(`${API}/analyses/${analysisId}/iocs`),
+      fetchJSON<Summary>(`${API}/analyses/${analysisId}/summary?compact=true`),
+      fetchJSON<Process[]>(`${API}/analyses/${analysisId}/processes`),
     ])
-      .then(([findingData, verdictData, chainData, riskData, iocData]) => {
-        setFindings(findingData.items);
-        setVerdict(verdictData);
-        setChains(chainData);
-        setRisks(riskData);
-        setIocs(iocData);
+      .then(([summaryData, processData]) => {
+        setSummary(summaryData);
+        setProcesses(processData);
+      })
+      .catch((e) => setError(e.message));
+  }, [analysisId, summaryReload]);
+
+  useEffect(() => {
+    if (!analysisId) return;
+    fetchJSON<LabContext>(`${API}/analyses/${analysisId}/lab-context`)
+      .then(setLab)
+      .catch((e) => setError(e.message));
+  }, [analysisId, labReload]);
+
+  useEffect(() => {
+    if (!analysisId) return;
+    fetchJSON<CaptureStatus>(`${API}/analyses/${analysisId}/capture`)
+      .then(setCapture)
+      .catch((e) => setError(e.message));
+  }, [analysisId, captureReload]);
+
+  useEffect(() => {
+    if (!analysisId) return;
+    fetchJSON<TriageResponse>(`${API}/analyses/${analysisId}/triage`)
+      .then((triage) => {
+        setFindings(triage.findings);
+        setFindingTotal(triage.finding_total);
+        setVerdict(triage.verdict);
+        setChains(triage.chains);
+        setRisks(triage.process_risks);
+        setIocs(triage.iocs);
       })
       .catch((e) => setError(e.message));
   }, [analysisId, triageReload]);
 
   useEffect(() => {
     if (!analysisId) return;
+    const live = capture?.status === "capturing";
     const eventTimer = window.setInterval(
-      () => setReload((value) => value + 1),
-      capture?.status === "capturing" ? 2000 : 10000,
+      () => setEventReload((value) => value + 1),
+      live ? 2500 : 15000,
+    );
+    const captureTimer = window.setInterval(
+      () => setCaptureReload((value) => value + 1),
+      live ? 2500 : 10000,
+    );
+    const summaryTimer = window.setInterval(
+      () => setSummaryReload((value) => value + 1),
+      live ? 5000 : 30000,
     );
     const triageTimer = window.setInterval(
       () => setTriageReload((value) => value + 1),
-      capture?.status === "capturing" ? 10000 : 30000,
+      live ? 12500 : 60000,
     );
     return () => {
       clearInterval(eventTimer);
+      clearInterval(captureTimer);
+      clearInterval(summaryTimer);
       clearInterval(triageTimer);
     };
   }, [analysisId, capture?.status]);
 
-  const visible = useMemo(
-    () =>
-      source === "all"
-        ? events
-        : events.filter((event) => event.source === source),
-    [events, source],
-  );
+  const visible = useMemo(() => {
+    const needle = deferredQuery.trim().toLowerCase();
+    const filtered = events.filter(
+      (event) =>
+        (!category || event.category === category) &&
+        (source === "all" || event.source === source) &&
+        (!processPid || event.process_pid === processPid) &&
+        (!needle ||
+          `${event.process_name} ${event.target} ${event.detail} ${event.domain} ${event.dst_ip}`
+            .toLowerCase()
+            .includes(needle)),
+    );
+    return normalizeInvestigationEvents(
+      filtered,
+      view === "registry" && registryRaw,
+    );
+  }, [events, category, source, processPid, deferredQuery, view, registryRaw]);
   const visibleFindings = useMemo(() => {
     const needle = deferredQuery.trim().toLowerCase();
     return findings.filter(
@@ -285,7 +379,8 @@ export default function App() {
       const list = await fetchJSON<Analysis[]>(`${API}/analyses`);
       setAnalyses(list);
       setAnalysisId(result.id);
-      setReload((v) => v + 1);
+      setEventReload((v) => v + 1);
+      setSummaryReload((v) => v + 1);
       setTriageReload((v) => v + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -304,7 +399,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      setReload((v) => v + 1);
+      setLabReload((v) => v + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -379,7 +474,12 @@ export default function App() {
     if (view === "registry")
       return (
         <>
-          <RegistryTriage findings={visibleFindings} events={visible} />
+          <RegistryTriage
+            findings={visibleFindings}
+            events={visible}
+            raw={registryRaw}
+            onToggleRaw={() => setRegistryRaw((value) => !value)}
+          />
           <EventTable
             events={visible}
             loading={loading}
@@ -649,14 +749,14 @@ export default function App() {
             icon={Activity}
             label="NORMALIZED EVENTS"
             value={
-              verdict?.normalized_event_count || summary?.total_events || 0
+              verdict?.normalized_event_count ?? summary?.total_events ?? 0
             }
             color="#7b8fa6"
           />
           <Metric
             icon={ShieldAlert}
             label="FINDINGS"
-            value={findings.length}
+            value={findingTotal}
             color="#f07d70"
           />
           <Metric
@@ -684,7 +784,10 @@ export default function App() {
             {error}
             <button
               onClick={() => {
-                setReload((v) => v + 1);
+                setEventReload((v) => v + 1);
+                setSummaryReload((v) => v + 1);
+                setCaptureReload((v) => v + 1);
+                setLabReload((v) => v + 1);
                 setTriageReload((v) => v + 1);
               }}
             >
@@ -771,6 +874,7 @@ function FindingList({
   findings: Finding[];
   title: string;
 }) {
+  const renderedFindings = findings.slice(0, 250);
   return (
     <div className="panel finding-panel">
       <div className="panel-title">
@@ -781,7 +885,7 @@ function FindingList({
         </div>
       </div>
       <div className="finding-list">
-        {findings.map((item) => (
+        {renderedFindings.map((item) => (
           <article className="finding-card" key={item.id}>
             <SeverityBadge severity={item.severity} score={item.score} />
             <div>
@@ -814,6 +918,7 @@ function FindingList({
   );
 }
 function ChainPanel({ chains }: { chains: BehaviorChain[] }) {
+  const renderedChains = chains.slice(0, 200);
   return (
     <div className="panel chain-panel">
       <div className="panel-title">
@@ -823,7 +928,7 @@ function ChainPanel({ chains }: { chains: BehaviorChain[] }) {
           <span>{chains.length}</span>
         </div>
       </div>
-      {chains.map((chain) => (
+      {renderedChains.map((chain) => (
         <article className="chain-card" key={chain.chain_id}>
           <SeverityBadge severity={chain.severity} score={chain.score} />
           <div>
@@ -852,9 +957,13 @@ function ChainPanel({ chains }: { chains: BehaviorChain[] }) {
 function RegistryTriage({
   findings,
   events,
+  raw,
+  onToggleRaw,
 }: {
   findings: Finding[];
   events: Event[];
+  raw: boolean;
+  onToggleRaw: () => void;
 }) {
   const persistence = findings.filter(
       (item) => item.category === "persistence",
@@ -876,18 +985,22 @@ function RegistryTriage({
           <b>{important.length}</b>
         </div>
         <div>
-          <strong>Raw registry events shown</strong>
+          <strong>{raw ? "Raw" : "Important"} registry events shown</strong>
           <b>{events.length}</b>
         </div>
         <p>
-          Detection views suppress duplicate KCB/open/query noise. Raw telemetry
-          remains available below.
+          KCB/open/query lifecycle noise is hidden by default. Existing raw
+          telemetry remains available for older analyses.
         </p>
+        <button className="quiet-button" onClick={onToggleRaw}>
+          {raw ? "Show important changes" : "Show legacy raw registry"}
+        </button>
       </div>
     </>
   );
 }
 function IocTable({ iocs }: { iocs: IOC[] }) {
+  const renderedIocs = iocs.slice(0, MAX_RENDERED_EVENTS);
   return (
     <div className="panel ioc-table-panel">
       <div className="panel-title">
@@ -904,7 +1017,7 @@ function IocTable({ iocs }: { iocs: IOC[] }) {
         <span>FIRST / LAST SEEN</span>
         <span>PROCESS / FINDINGS</span>
       </div>
-      {iocs.map((item) => (
+      {renderedIocs.map((item) => (
         <div className="ioc-table-row" key={`${item.type}-${item.value}`}>
           <SeverityBadge severity={item.risk_level} />
           <b>{item.type.replace("_", " ")}</b>
@@ -959,7 +1072,7 @@ function InvestigationTimeline({
           })),
       ]
         .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime())
-        .slice(-1500),
+        .slice(-MAX_RENDERED_EVENTS),
     [events, findings, severity],
   );
   return (
@@ -1097,13 +1210,20 @@ function EventTable({
   setSource: (value: string) => void;
   onSelect: (event: Event) => void;
 }) {
+  const renderedEvents = events.slice(-MAX_RENDERED_EVENTS);
   return (
     <div className="panel event-panel">
       <div className="panel-title">
         <div>
           <Activity size={16} />
           <strong>{title}</strong>
-          <span>{events.length} shown</span>
+          <span>
+            {renderedEvents.length}
+            {events.length > renderedEvents.length
+              ? ` of ${events.length}`
+              : ""}
+            {" shown"}
+          </span>
         </div>
         <div className="table-actions">
           <label>
@@ -1128,7 +1248,7 @@ function EventTable({
         {loading ? (
           <LoadingRows />
         ) : (
-          events.map((event) => (
+          renderedEvents.map((event) => (
             <button
               className="event-row"
               key={event.id}
@@ -1313,6 +1433,7 @@ function ProcessTree({
     processes.forEach((process) => visit(process, 0));
     return result;
   }, [processes, collapsed]);
+  const renderedRows = rows.slice(-1000);
   return (
     <div className="panel process-panel">
       <div className="panel-title">
@@ -1323,7 +1444,7 @@ function ProcessTree({
         </div>
       </div>
       <div className="tree">
-        {rows.map(({ process, depth, children }, index) => {
+        {renderedRows.map(({ process, depth, children }, index) => {
           const risk = risks.get(process.pid);
           const timing = risk
             ? `Started: ${formatDate(risk.start_timestamp)}\nStopped: ${formatDate(risk.stop_timestamp)}`

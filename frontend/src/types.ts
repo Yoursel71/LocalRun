@@ -141,6 +141,18 @@ export interface FindingsResponse {
   normalized_event_count: number;
 }
 
+export interface TriageResponse {
+  findings: Finding[];
+  finding_total: number;
+  verdict: Verdict;
+  chains: BehaviorChain[];
+  process_risks: ProcessRisk[];
+  iocs: IOC[];
+  raw_event_count: number;
+  normalized_event_count: number;
+  cache_hit: boolean;
+}
+
 export interface BehaviorChain {
   chain_id: string;
   score: number;

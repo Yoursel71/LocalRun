@@ -45,6 +45,7 @@ class LabContext(Base):
 class NormalizedEvent(Base):
     __tablename__ = "events"
     __table_args__ = (
+        Index("idx_events_analysis_id", "analysis_id", "id"),
         Index("idx_events_analysis_ts", "analysis_id", "timestamp"),
         Index("idx_events_analysis_category", "analysis_id", "category"),
         Index("idx_events_analysis_pid", "analysis_id", "process_pid"),

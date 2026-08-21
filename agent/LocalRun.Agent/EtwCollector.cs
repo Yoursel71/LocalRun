@@ -53,6 +53,10 @@ internal sealed class EtwCollector : IDisposable
         kernel.FileIORename += data => HandleFile(data, "rename");
         kernel.FileIODelete += data => HandleFile(data, "delete");
         kernel.FileIOFileDelete += data => HandleFile(data, "delete");
+        kernel.RegistryCreate += data => HandleRegistry(data, "create");
+        kernel.RegistrySetValue += data => HandleRegistry(data, "modify");
+        kernel.RegistryDelete += data => HandleRegistry(data, "delete");
+        kernel.RegistryDeleteValue += data => HandleRegistry(data, "delete");
         kernel.TcpIpConnect += data => HandleNetwork(data, "tcp", "connect");
         kernel.TcpIpConnectIPV6 += data => HandleNetwork(data, "tcp", "connect");
         kernel.TcpIpSend += data => HandleNetwork(data, "tcp", "send");
@@ -74,18 +78,8 @@ internal sealed class EtwCollector : IDisposable
     private void OnKernelEvent(TraceEvent data)
     {
         LogKernelEventName(data.EventName);
-        if (data.ProcessID == ownProcessId) return;
-        try
-        {
-            // Typed parser callbacks above handle other categories. Keeping registry on All
-            // preserves its broad event coverage without emitting typed events twice.
-            if (EtwEventNameMatcher.MatchKernelEvent(data.EventName)?.Category == "registry")
-                EmitRegistry(data);
-        }
-        catch (Exception exception)
-        {
-            Debug.WriteLine($"Ignored undecodable ETW event {data.EventName}: {exception.Message}");
-        }
+        // Typed parser callbacks handle emission. All remains attached only for
+        // one-time event-name diagnostics across Windows builds.
     }
 
     private void OnDynamicEvent(TraceEvent data)
@@ -113,6 +107,7 @@ internal sealed class EtwCollector : IDisposable
 
     private void HandleProcess(TraceEvent data, string action) => Handle(data, () => EmitProcess(data, action));
     private void HandleFile(TraceEvent data, string action) => Handle(data, () => EmitFile(data, action));
+    private void HandleRegistry(TraceEvent data, string action) => Handle(data, () => EmitRegistry(data, action));
     private void HandleNetwork(TraceEvent data, string protocol, string action) => Handle(data, () => EmitNetwork(data, protocol, action));
     private void HandleImage(TraceEvent data) => Handle(data, () => EmitImage(data));
 
@@ -154,14 +149,11 @@ internal sealed class EtwCollector : IDisposable
         if (action == "create" && IsExecutable(path)) _ = HashWhenReadyAsync(path, data.ProcessID, data.ProcessName);
     }
 
-    private void EmitRegistry(TraceEvent data)
+    private void EmitRegistry(TraceEvent data, string action)
     {
         var eventName = data.EventName;
-        var action = eventName.Contains("Delete", StringComparison.OrdinalIgnoreCase) ? "delete" :
-            eventName.Contains("SetValue", StringComparison.OrdinalIgnoreCase) ? "modify" :
-            eventName.Contains("Create", StringComparison.OrdinalIgnoreCase) ? "create" : null;
         var key = Text(data, "KeyName", "KeyPath");
-        if (action is null || string.IsNullOrWhiteSpace(key)) return;
+        if (string.IsNullOrWhiteSpace(key)) return;
         var item = new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "registry", Action = action,

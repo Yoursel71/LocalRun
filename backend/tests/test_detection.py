@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 
 from fastapi.testclient import TestClient
 
@@ -116,6 +118,7 @@ def test_detection_cache_updates_when_live_events_arrive():
     analysis_id = create_analysis("live-update-fixture", benign_events())
     with SessionLocal() as db:
         before = analyze(db, analysis_id)
+        assert analyze(db, analysis_id) is before
         db.add(NormalizedEvent(
             analysis_id=analysis_id, timestamp=START + timedelta(seconds=30), source="native-agent",
             category="process", action="create", process_pid=900, process_ppid=50,
@@ -125,8 +128,23 @@ def test_detection_cache_updates_when_live_events_arrive():
         ))
         db.commit()
         after = analyze(db, analysis_id)
+        assert after is not before
     assert after.raw_event_count == before.raw_event_count + 1
     assert any(item.rule_id == "POWERSHELL_ENCODED" for item in after.findings)
+
+
+def test_concurrent_analysis_requests_share_one_cached_result():
+    analysis_id = create_analysis("single-flight-cache-fixture", suspicious_events())
+    barrier = Barrier(5)
+
+    def run_analysis():
+        with SessionLocal() as db:
+            barrier.wait()
+            return analyze(db, analysis_id)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(pool.map(lambda _index: run_analysis(), range(5)))
+    assert len({id(result) for result in results}) == 1
 
 
 def test_triage_api_endpoints_and_old_analysis_compatibility():
@@ -146,3 +164,44 @@ def test_triage_api_endpoints_and_old_analysis_compatibility():
         old_verdict = client.get(f"/api/analyses/{old_id}/verdict")
         assert old_verdict.status_code == 200
         assert old_verdict.json()["score"] < 40
+
+
+def test_combined_triage_matches_backward_compatible_endpoints():
+    analysis_id = create_analysis("combined-triage-fixture", suspicious_events())
+    with TestClient(app) as client:
+        combined = client.get(f"/api/analyses/{analysis_id}/triage").json()
+        findings = client.get(f"/api/analyses/{analysis_id}/findings", params={"limit": 1000}).json()
+        assert combined["findings"] == findings["items"]
+        assert combined["finding_total"] == findings["total"]
+        assert combined["verdict"] == client.get(f"/api/analyses/{analysis_id}/verdict").json()
+        assert combined["chains"] == client.get(f"/api/analyses/{analysis_id}/chains").json()
+        assert combined["process_risks"] == client.get(f"/api/analyses/{analysis_id}/process-risk").json()
+        assert combined["iocs"] == client.get(f"/api/analyses/{analysis_id}/iocs").json()
+
+
+def test_incremental_event_retrieval_uses_event_ids():
+    analysis_id = create_analysis("incremental-events-fixture", suspicious_events())
+    with TestClient(app) as client:
+        all_rows = client.get(f"/api/analyses/{analysis_id}/events", params={"limit": 5000}).json()
+        marker = all_rows[3]["id"]
+        incremental = client.get(
+            f"/api/analyses/{analysis_id}/events",
+            params={"after_id": marker, "limit": 3},
+        ).json()
+        assert [row["id"] for row in incremental] == [row["id"] for row in all_rows[4:7]]
+        assert all(row["id"] > marker for row in incremental)
+
+
+def test_old_registry_noise_is_hidden_from_detection_but_raw_api_keeps_it():
+    rows = benign_events() + [
+        event(6, "registry", "create", pid=500, name="notepad.exe", target=r"HKCU\Software\Noise", detail='{"etw_event":"Registry/KCBCreate"}'),
+        event(6.01, "registry", "create", pid=500, name="notepad.exe", target=r"HKCU\Software\Noise", detail='{"etw_event":"Registry/KCBCreate"}'),
+    ]
+    analysis_id = create_analysis("legacy-registry-noise-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert result.raw_event_count == len(rows)
+    assert result.normalized_event_count == len(benign_events())
+    with TestClient(app) as client:
+        raw = client.get(f"/api/analyses/{analysis_id}/events", params={"category": "registry"}).json()
+    assert len(raw) == 3

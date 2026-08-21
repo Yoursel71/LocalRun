@@ -30,11 +30,11 @@ Procmon, Autoruns, Regshot, Sysmon, FakeNet-NG, Wireshark, and tshark are not re
 | Processes | Kernel ETW | Create, terminate, PID/PPID, image path, command line |
 | Files | Kernel ETW | Create, write, rename, delete |
 | Executable files | ETW + SHA-256 | Best-effort hashing after creation |
-| Registry | Kernel ETW | Create, modify, delete |
+| Registry | Kernel ETW | Key/value create, modify, delete; KCB/open/query lifecycle noise is not buffered |
 | Persistence | Registry classification | Run/RunOnce, Winlogon, Services, TaskCache changes |
 | Services | Windows Event Log | Create, modify, delete when emitted by Windows |
 | Scheduled tasks | Task Scheduler Operational log | Create, modify, delete |
-| Network | Kernel ETW | TCP connects, UDP sends, local/remote endpoints |
+| Network | Kernel ETW | TCP/UDP connect, send, receive, local/remote endpoints |
 | DNS | DNS Client ETW | Query names |
 | Images/DLLs | Kernel ETW | Image loads where available |
 
@@ -44,7 +44,7 @@ Every native event includes an event ID, session ID, UTC timestamp, category, ac
 
 LocalRun derives explainable findings from normalized telemetry in `backend/localrun/detection`. The engine currently covers contextual process execution, PowerShell and LOLBin command patterns, suspicious parent-child relationships, file drops, persistence-sensitive registry locations, services, scheduled tasks, DNS, and outbound connections.
 
-Detection is deterministic and cached by analysis event count. Repetitive ETW KCB/open/query observations and identical events inside 50 ms windows are suppressed only in detection views; raw events are never deleted.
+Detection is deterministic and cached by the latest append-only event generation. Concurrent requests for the same generation share one result. Legacy KCB/open/query observations are excluded before ORM materialization, and identical events inside 50 ms windows are suppressed in detection views; stored raw events are never deleted.
 
 Correlations connect related file, process, registry, DNS, and network observations using PID, PPID, path, and bounded time windows. Examples include dropped-file execution, DNS followed by a connection, and a newly dropped executable making an outbound connection.
 
@@ -62,6 +62,7 @@ A finding or score is an investigation aid, not automatic proof of malware. Ever
 
 Triage API endpoints are available under each analysis:
 
+- `GET /api/analyses/{id}/triage` — retrieve findings, verdict, chains, process risks, and IOCs from one cached analysis pass.
 - `GET /api/analyses/{id}/findings` — filter by severity, category, process, or search text.
 - `GET /api/analyses/{id}/findings/{finding_id}` — retrieve a finding with its evidence.
 - `GET /api/analyses/{id}/verdict` — retrieve the explainable overall score and summary counts.
@@ -70,6 +71,8 @@ Triage API endpoints are available under each analysis:
 - `GET /api/analyses/{id}/iocs` — filter derived indicators by type, risk, or search text.
 
 Existing analysis, event, import, and native-agent ingest endpoints remain backward compatible.
+
+Live event polling uses `GET /api/analyses/{id}/events?after_id=...` and retains only a bounded recent window in the browser. Summary/process data and triage results refresh at slower independent intervals. Set `LOCALRUN_PERF_LOG=1` on the backend to print concise development timing diagnostics for events, summaries, and detection cache hits/misses.
 
 ## Requirements
 
@@ -251,7 +254,7 @@ dotnet test -c Release
 - Service deletion and scheduled-task events depend on the relevant Windows logs being emitted and enabled.
 - Network telemetry records connection metadata, not packet contents.
 - A restarted agent creates a new session; it does not yet automatically resume an older spool.
-- Detection is recalculated when live event count changes; very large continuously active captures may benefit from persisted incremental findings in a future release.
+- Detection is recalculated when the latest event ID changes; the result is cached and single-flight, but very large continuously active captures may still benefit from persisted incremental findings in a future release.
 - Rules are intentionally compact and explainable; they are not a replacement for an antivirus engine or analyst review.
 
 ## Dependencies and licenses
