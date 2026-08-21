@@ -10,3 +10,6 @@ frontend/dist/
 frontend/vite.config.js
 frontend/vite.config.d.ts
 .env
+agent/**/bin/
+agent/**/obj/
+agent/captures/

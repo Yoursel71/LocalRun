@@ -1,4 +1,4 @@
-export type Category = 'all' | 'process' | 'file' | 'registry' | 'network' | 'persistence'
+export type Category = 'all' | 'process' | 'file' | 'registry' | 'service' | 'task' | 'persistence' | 'network' | 'dns'
 
 export interface Analysis {
   id: number
@@ -70,4 +70,13 @@ export interface LabContext {
   captured_at?: string | null
   checks: Record<'isolation' | 'checkpoint' | 'sysmon' | 'tshark', 'pass' | 'warn' | 'fail' | 'unknown'>
   coverage: Record<string, number>
+}
+
+export interface CaptureStatus {
+  native: boolean
+  status: 'capturing' | 'stopped' | 'imported'
+  session_id?: string
+  hostname?: string | null
+  agent_version?: string | null
+  last_seen_at?: string
 }

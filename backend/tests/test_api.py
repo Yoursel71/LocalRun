@@ -1,4 +1,6 @@
 from fastapi.testclient import TestClient
+from datetime import datetime, timezone
+from uuid import uuid4
 
 from localrun.main import app
 
@@ -39,3 +41,29 @@ def test_rejects_unknown_lab_context_schema():
         analysis_id = client.get("/api/analyses").json()[0]["id"]
         response = client.put(f"/api/analyses/{analysis_id}/lab-context", json={"schema": "unknown/v1"})
         assert response.status_code == 422
+
+
+def test_native_agent_session_ingest_and_deduplicate():
+    session_id = str(uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    with TestClient(app) as client:
+        started = client.post("/api/agent/sessions", json={
+            "session_id": session_id, "hostname": "LAB-WIN11",
+            "agent_version": "0.1.0", "started_at": now,
+        })
+        assert started.status_code == 200
+        analysis_id = started.json()["id"]
+        batch = {"session_id": session_id, "events": [{
+            "event_id": "event-1", "timestamp": now, "category": "process", "action": "create",
+            "process_id": 4242, "parent_process_id": 100, "process_name": "example.exe",
+            "command_line": "example.exe --benign-test", "path": "C:\\Lab\\example.exe",
+        }]}
+        first = client.post("/api/agent/events", json=batch)
+        second = client.post("/api/agent/events", json=batch)
+        assert first.json()["accepted"] == 1
+        assert second.json()["duplicates"] == 1
+        processes = client.get(f"/api/analyses/{analysis_id}/processes").json()
+        assert processes[0]["pid"] == 4242
+        assert processes[0]["command_line"] == "example.exe --benign-test"
+        stopped = client.post(f"/api/agent/sessions/{session_id}/stop", json={"stopped_at": now})
+        assert stopped.json()["status"] == "stopped"

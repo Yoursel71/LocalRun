@@ -6,10 +6,11 @@ import shutil
 import tempfile
 from collections import Counter
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,10 +19,10 @@ from sqlalchemy.orm import Session
 
 from .db import SessionLocal, init_db
 from .ingest import parse_autoruns_csv, parse_fakenet_log, parse_pcap, parse_procmon_csv, parse_regshot_diff, parse_sysmon_evtx
-from .models import Analysis, LabContext, NormalizedEvent
-from .schemas import AnalysisRead, EventRead, LabContextImport
+from .models import AgentSession, Analysis, LabContext, NormalizedEvent
+from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport
 from .seed import ensure_demo
-from .service import store_analysis
+from .service import store_agent_events, store_analysis
 
 MAX_UPLOAD = 500 * 1024 * 1024
 PARSERS = {".evtx": parse_sysmon_evtx, ".pcap": parse_pcap, ".pcapng": parse_pcap}
@@ -44,7 +45,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="LocalRun API", version="0.2.0", description="Local log viewer; never executes samples.", lifespan=lifespan)
+app = FastAPI(title="LocalRun API", version="0.3.0", description="Local telemetry analysis platform; never executes samples.", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -62,6 +63,15 @@ def get_db():
 Db = Annotated[Session, Depends(get_db)]
 
 
+def require_agent_token(x_localrun_token: Annotated[str | None, Header()] = None) -> None:
+    expected = os.getenv("LOCALRUN_AGENT_TOKEN")
+    if expected and x_localrun_token != expected:
+        raise HTTPException(401, "Invalid agent token")
+
+
+AgentAuth = Annotated[None, Depends(require_agent_token)]
+
+
 @app.get("/api/health")
 def health() -> dict[str, str | bool]:
     return {"status": "ok", "tshark": bool(os.getenv("TSHARK_PATH") or shutil.which("tshark"))}
@@ -75,6 +85,68 @@ def analyses(db: Db):
 @app.post("/api/demo", response_model=AnalysisRead)
 def create_demo():
     return ensure_demo()
+
+
+@app.post("/api/agent/sessions", response_model=AnalysisRead)
+def start_agent_session(payload: AgentSessionStart, db: Db, _auth: AgentAuth):
+    existing = db.scalar(select(AgentSession).where(AgentSession.session_id == payload.session_id))
+    if existing:
+        return db.get(Analysis, existing.analysis_id)
+    analysis = Analysis(
+        name=payload.name or f"Live capture · {payload.hostname or payload.session_id[:8]}",
+        source_name=f"native-agent:{payload.session_id}",
+    )
+    db.add(analysis)
+    db.flush()
+    db.add(AgentSession(
+        session_id=payload.session_id, analysis_id=analysis.id, hostname=payload.hostname,
+        agent_version=payload.agent_version, status="capturing", started_at=payload.started_at,
+        last_seen_at=datetime.now(timezone.utc),
+    ))
+    db.commit()
+    db.refresh(analysis)
+    return analysis
+
+
+@app.post("/api/agent/events")
+def ingest_agent_events(payload: AgentEventBatch, db: Db, _auth: AgentAuth):
+    if any(event.session_id and event.session_id != payload.session_id for event in payload.events):
+        raise HTTPException(422, "Event session_id does not match batch session_id")
+    session = db.scalar(select(AgentSession).where(AgentSession.session_id == payload.session_id))
+    if not session:
+        raise HTTPException(404, "Agent session not found; start the session first")
+    if session.status == "stopped":
+        raise HTTPException(409, "Agent session is already stopped")
+    accepted, duplicates = store_agent_events(db, session, payload.events)
+    session.last_seen_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"accepted": accepted, "duplicates": duplicates, "analysis_id": session.analysis_id}
+
+
+@app.post("/api/agent/sessions/{session_id}/stop")
+def stop_agent_session(session_id: str, payload: AgentSessionStop, db: Db, _auth: AgentAuth):
+    session = db.scalar(select(AgentSession).where(AgentSession.session_id == session_id))
+    if not session:
+        raise HTTPException(404, "Agent session not found")
+    session.status = "stopped"
+    session.stopped_at = payload.stopped_at
+    session.last_seen_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": session.status, "analysis_id": session.analysis_id}
+
+
+@app.get("/api/analyses/{analysis_id}/capture")
+def capture_status(analysis_id: int, db: Db):
+    _analysis_or_404(db, analysis_id)
+    session = db.scalar(select(AgentSession).where(AgentSession.analysis_id == analysis_id))
+    if not session:
+        return {"native": False, "status": "imported"}
+    return {
+        "native": True, "session_id": session.session_id, "status": session.status,
+        "hostname": session.hostname, "agent_version": session.agent_version,
+        "started_at": session.started_at, "stopped_at": session.stopped_at,
+        "last_seen_at": session.last_seen_at,
+    }
 
 
 @app.post("/api/ingest", response_model=AnalysisRead)
@@ -120,14 +192,14 @@ def _analysis_or_404(db: Session, analysis_id: int) -> Analysis:
 def events(
     analysis_id: int,
     db: Db,
-    category: Literal["process", "file", "registry", "network", "service", "task", "persistence", "telemetry"] | None = None,
+    category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry"] | None = None,
     search: str | None = None,
     limit: int = Query(1000, ge=1, le=5000),
 ):
     _analysis_or_404(db, analysis_id)
     query = select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id)
     if category:
-        query = query.where(NormalizedEvent.category.in_(["persistence", "service", "task"])) if category == "persistence" else query.where(NormalizedEvent.category == category)
+        query = query.where(NormalizedEvent.category == category)
     if search:
         needle = f"%{search}%"
         query = query.where(or_(
@@ -135,7 +207,8 @@ def events(
             NormalizedEvent.detail.like(needle), NormalizedEvent.domain.like(needle),
             NormalizedEvent.dst_ip.like(needle),
         ))
-    return db.scalars(query.order_by(NormalizedEvent.timestamp).limit(limit)).all()
+    rows = db.scalars(query.order_by(NormalizedEvent.timestamp.desc()).limit(limit)).all()
+    return list(reversed(rows))
 
 
 @app.get("/api/analyses/{analysis_id}/summary")
