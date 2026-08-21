@@ -1,0 +1,16 @@
+REGSHOT 2.0.1.70 x64 ANSI
+
+Keys added: 1
+----------------------------------
+HKCU\Software\LocalRunDemo
+
+Values modified: 1
+----------------------------------
+HKCU\Software\LocalRunDemo\LastOpened: "benign-demo.txt"
+
+Files added: 1
+----------------------------------
+C:\Lab\benign-demo.txt
+
+Total changes: 3
+

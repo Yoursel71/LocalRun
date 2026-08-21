@@ -1,0 +1,5 @@
+"Time of Day","Process Name","PID","Operation","Path","Result","Detail"
+"09:14:03.1010000","notepad.exe","4120","CreateFile","C:\Lab\benign-demo.txt","SUCCESS","Desired Access: Generic Write"
+"09:14:04.2020000","notepad.exe","4120","WriteFile","C:\Lab\benign-demo.txt","SUCCESS","Offset: 0, Length: 31"
+"09:14:05.3030000","notepad.exe","4120","RegSetValue","HKCU\Software\LocalRunDemo\LastOpened","SUCCESS","Type: REG_SZ"
+
