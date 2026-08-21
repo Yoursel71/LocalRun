@@ -62,9 +62,29 @@ Process risk scores use capped, diminishing weights rather than unlimited point 
 
 A finding or score is an investigation aid, not automatic proof of malware. Every result retains rule IDs, reasons, timestamps, targets, related raw event IDs, and evidence.
 
+## Process-centric investigation model
+
+Every analysis is materialized into one normalized `ProcessProfile` per observed PID, making the process the primary investigation object (see `backend/localrun/detection/profiles.py`). Each profile carries identity (pid/ppid/name/image path/command line/user/signature/hash), lifecycle state (running, terminated, or pre-existing), parent and child references, per-process behavior counters (files created/modified/deleted/executed, registry set/created/deleted, persistence events, DNS queries, network connections, command-interpreter events, services, scheduled tasks, module loads, children spawned), semantic command-line tags, a per-process behavior timeline, and a process verdict (Benign / No verdict / Suspicious / Malicious) with a 0–100 score.
+
+Relevance filtering hides empty and trusted-noise processes by default while never deleting telemetry. A process is surfaced when it is the sample root or a descendant, has findings or a suspicious score, executes a command/script/interpreter, touches files/registry/persistence, performs DNS or network activity, registers a service or scheduled task, is unsigned in a user-writable path, or is linked to a suspicious process. Contextual trust (Microsoft signature, protected path, expected parent, browser subprocess, no suspicious behavior) demotes background noise into collapsible Trusted/Background tiers rather than suppressing it by filename.
+
+Command execution is a first-class behavior. Script hosts and LOLBins (`cmd`, `powershell`/`pwsh`, `wscript`/`cscript`, `mshta`, `rundll32`, `regsvr32`, `schtasks`, `sc`, `attrib`, `certutil`, `bitsadmin`, `curl`/`wget`, `reg`, and more) get derived semantic tags such as *Encoded PowerShell*, *Hidden window*, *ExecutionPolicy bypass*, *Hides file attributes (+h/+s)*, *Creates scheduled task*, *Deletes volume shadow copies*, and *Launches payload from user-writable path*. Registry actions are normalized to CreateKey/SetValue/DeleteKey/DeleteValue and persistence classes are separated as a high-priority section.
+
 Triage API endpoints are available under each analysis:
 
-- `GET /api/analyses/{id}/triage` — retrieve findings, verdict, chains, process risks, and IOCs from one cached analysis pass.
+- `GET /api/analyses/{id}/triage` — retrieve findings, verdict, chains, process risks, process profiles, and IOCs from one cached analysis pass.
+- `GET /api/analyses/{id}/process-profiles` — list per-process profiles (add `relevant_only=true` to hide background/trusted noise).
+- `GET /api/analyses/{id}/process-profiles/{pid}` — retrieve one process with grouped files, registry, persistence, DNS, connections, modules, YARA hits, and its behavior timeline.
+- `GET /api/analyses/{id}/report?format=json|markdown` — a full analyst report (verdict, sample chain, per-process behavior, persistence, defanged key indicators, YARA); Markdown is downloadable.
+- `GET /api/analyses/{id}/sigma?download=true` — Sigma-style detection rules derived from the analysis's confirmed behaviors, as JSON or a downloadable `.yml`.
+
+### Enrichment and export (Phase 2)
+
+YARA matches are attached to the file rows they hit and to the owning process, contribute a `yara_hits` counter, add a timeline entry, and lift the process out of the trusted-noise tier. The dashboard surfaces them as badges on file rows, on the process details header, and in the IOC explorer. A **Signature & trust enrichment** view lists process images by signing state (unsigned / unknown / signed·valid, with publisher and trust score) as supporting evidence — never as a sole verdict.
+
+The **Attack timeline** view renders one swimlane per relevant process, ordered malicious-first, with time-positioned behavior markers colored by category so an analyst can see the intrusion unfold at a glance. The **IOC explorer** adds type/risk/sample-tree filters, value search, per-indicator process pivots, YARA badges, and defanged copy.
+
+Two exports turn an analysis into shareable artifacts. The **investigation report** (Markdown or JSON) captures the verdict, the suspicious-process chain with command lines and behavior counts, persistence, correlated chains, YARA, and a defanged key-indicator table. The **Sigma export** derives experimental `process_creation`/`registry_set`/`network_connection` detections from confirmed behaviors (encoded/hidden PowerShell, LOLBin download tools, shadow-copy deletion, Run-key persistence, user-writable execution, name masquerade, dropped-executable network access) as a starting point for detection engineering — validate before deployment.
 - `GET /api/analyses/{id}/findings` — filter by severity, category, process, or search text.
 - `GET /api/analyses/{id}/findings/{finding_id}` — retrieve a finding with its evidence.
 - `GET /api/analyses/{id}/verdict` — retrieve the explainable overall score and summary counts.
@@ -168,12 +188,17 @@ The dashboard provides:
 - Suspicious-behavior triage and correlated behavior chains
 - Confidence, primary verdict reasons, and an expandable suppressed-background count
 - Unified raw-event and detection timeline
-- Sample-root selection and a process tree that prioritizes suspicious ancestry while grouping trusted service/browser instances
+- Sample-root selection and a process-first tree with inline command lines, verdict badges, file/registry/network/persistence counters, auto-collapsed trusted branches, and Trusted/Background/All-raw toggles
+- A process details panel (Summary, Files, Registry, Persistence, Network, Children, Modules, Findings, Timeline) with a copyable command line and a per-process behavior timeline
+- A Suspicious view that highlights the actual bad chain process-by-process (command line, dropped file, persistence, outbound network, related findings) instead of a flat alert dump
+- Grouped file activity by process and path, and normalized registry operations, with high-interest path badges (AppData/Temp/Startup/Downloads/ProgramData)
 - Process, file, registry, service, scheduled-task, persistence, network, and DNS filters
 - Important/persistence registry separation without removing raw activity
 - Dedicated IOC pivots for hashes, domains, IPs, ports, executable paths, and registry keys
-- Defensive YARA/signature results with hash and process association when the backend can access an artifact
-- Event detail inspection and CSV export
+- Defensive YARA/signature results with hash and process association, attached to file rows and owning processes, plus a signature/trust enrichment view
+- A process-swimlane attack timeline and an IOC explorer with filters, pivots, and defanged indicators
+- Event CSV export, plus downloadable Markdown investigation reports and Sigma-style derived detection rules
+- Event detail inspection
 - Lab Safety warnings and optional evidence/lab-context import
 
 Live captures poll for new events every two seconds. Imported analyses and completed captures remain available from SQLite.

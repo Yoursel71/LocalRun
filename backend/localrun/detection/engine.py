@@ -16,6 +16,7 @@ from ..yara import get_yara_engine
 from .baseline import build_process_trust, is_browser, is_user_writable, suppress_background_findings
 from .correlations import build_chains, correlate
 from .models import BehaviorChain, Finding, ProcessRisk, Verdict
+from .profiles import ProcessProfile, build_process_profiles
 from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, persistence_kind, stable_id
 from .scoring import SEVERITY_ORDER, score_processes, score_verdict, severity_for_score
 
@@ -35,6 +36,7 @@ class DetectionResult:
     root_process: dict[str, Any] | None
     yara_matches: list[dict[str, Any]]
     yara_status: dict[str, Any]
+    process_profiles: list[ProcessProfile]
 
 
 _cache: dict[int, tuple[int, DetectionResult]] = {}
@@ -277,6 +279,7 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         findings, suppressed = suppress_background_findings(all_findings, trust, events, sample_pids)
         chains = build_chains(events, findings, root_process["pid"] if root_process else None)
         process_risks = score_processes(events, findings, trust, sample_pids)
+        profiles = build_process_profiles(events, findings, suppressed, trust, process_risks, sample_pids, root_process["pid"] if root_process else None, yara_matches)
         iocs = _ioc_rows(events, findings, process_risks, sample_pids, yara_matches)
         persistence_count = sum(item.category == "persistence" for item in findings)
         network_indicators = len({(event.dst_ip, event.dst_port, event.domain) for event in events if event.category == "network" or event.domain})
@@ -284,7 +287,7 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         result = DetectionResult(
             findings, suppressed, chains, process_risks, verdict, iocs, raw_event_count, len(events),
             {pid: item.as_dict() for pid, item in trust.items()}, _process_groups(events, process_risks),
-            root_process, yara_matches, yara_status,
+            root_process, yara_matches, yara_status, profiles,
         )
         with _cache_lock:
             _cache[analysis_id] = (generation, result)

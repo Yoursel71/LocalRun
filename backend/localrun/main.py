@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -302,6 +302,7 @@ def triage(analysis_id: int, db: Db, finding_limit: int = Query(1000, ge=1, le=5
         "trust_contexts": result.trust_contexts,
         "process_groups": result.process_groups,
         "root_process": result.root_process,
+        "process_profiles": [item.as_summary() for item in result.process_profiles[:5000]],
         "yara_matches": result.yara_matches[:500],
         "yara_status": result.yara_status,
         "raw_event_count": result.raw_event_count,
@@ -390,6 +391,58 @@ def set_root_process(analysis_id: int, update: RootProcessUpdate, db: Db):
     db.commit()
     invalidate_analysis_cache(analysis_id)
     return {"analysis_id": analysis_id, "root_process_pid": update.process_pid}
+
+
+@app.get("/api/analyses/{analysis_id}/process-profiles")
+def process_profiles(analysis_id: int, db: Db, relevant_only: bool = False):
+    _analysis_or_404(db, analysis_id)
+    rows = analyze(db, analysis_id).process_profiles
+    if relevant_only:
+        rows = [item for item in rows if item.relevant]
+    return [item.as_summary() for item in rows[:5000]]
+
+
+@app.get("/api/analyses/{analysis_id}/process-profiles/{process_pid}")
+def process_profile_detail(analysis_id: int, process_pid: int, db: Db):
+    _analysis_or_404(db, analysis_id)
+    profile = next((item for item in analyze(db, analysis_id).process_profiles if item.pid == process_pid), None)
+    if not profile:
+        raise HTTPException(404, "Process not found in this analysis")
+    return profile.as_detail()
+
+
+def _slugify(value: str) -> str:
+    slug = "".join(char if char.isalnum() else "-" for char in value.lower()).strip("-")
+    return slug or "localrun"
+
+
+@app.get("/api/analyses/{analysis_id}/report")
+def analysis_report(analysis_id: int, db: Db, format: Literal["json", "markdown"] = "json"):
+    from .detection.reporting import build_report, render_markdown
+    analysis = _analysis_or_404(db, analysis_id)
+    result = analyze(db, analysis_id)
+    report = build_report(analysis.name, analysis_id, result)
+    if format == "markdown":
+        return PlainTextResponse(
+            render_markdown(report), media_type="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="{_slugify(analysis.name)}-report.md"'},
+        )
+    return report
+
+
+@app.get("/api/analyses/{analysis_id}/sigma")
+def analysis_sigma(analysis_id: int, db: Db, download: bool = False):
+    from .detection.reporting import build_sigma_rules
+    analysis = _analysis_or_404(db, analysis_id)
+    result = analyze(db, analysis_id)
+    rules = build_sigma_rules(analysis.name, result)
+    if download:
+        combined = "\n---\n".join(rule["sigma"] for rule in rules) or "# No confirmed behaviors produced a Sigma rule.\n"
+        return PlainTextResponse(
+            combined, media_type="text/yaml",
+            headers={"Content-Disposition": f'attachment; filename="{_slugify(analysis.name)}-sigma.yml"'},
+        )
+    return {"count": len(rules), "rules": rules}
 
 
 @app.get("/api/yara/status")

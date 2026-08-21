@@ -13,6 +13,8 @@ from .models import Finding
 SYSTEM_NAMES = {
     "svchost.exe", "services.exe", "lsass.exe", "csrss.exe", "wininit.exe",
     "winlogon.exe", "smss.exe", "runtimebroker.exe", "searchapp.exe", "explorer.exe",
+    "conhost.exe", "dllhost.exe", "taskhostw.exe", "sihost.exe", "ctfmon.exe",
+    "wmiprvse.exe", "searchindexer.exe", "spoolsv.exe", "fontdrvhost.exe",
 }
 BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "iexplore.exe"}
 EXPECTED_PARENTS: dict[str, set[str]] = {
@@ -70,6 +72,22 @@ def is_protected_windows_path(path: str | None) -> bool:
     return bool(re.match(r"^[a-z]:\\windows\\(?:system32|syswow64|winsxs)\\", value))
 
 
+# A few genuine Windows binaries live directly in C:\Windows\ rather than System32.
+# Their expected directory is tracked explicitly so the masquerade check does not
+# flag a legitimately located explorer.exe or regedit.exe.
+WINDOWS_ROOT_BINARIES = {"explorer.exe", "regedit.exe", "hh.exe", "notepad.exe", "splwow64.exe", "fontview.exe"}
+
+
+def is_expected_system_path(name: str | None, path: str | None) -> bool:
+    """True when a known system binary is in a location Windows actually ships it from."""
+    if is_protected_windows_path(path):
+        return True
+    value = (path or "").replace("/", "\\").lower()
+    if (name or "").lower() in WINDOWS_ROOT_BINARIES:
+        return bool(re.match(r"^[a-z]:\\windows\\[^\\]+$", value))
+    return False
+
+
 def is_windows_apps_path(path: str | None) -> bool:
     return "\\program files\\windowsapps\\" in (path or "").replace("/", "\\").lower()
 
@@ -116,12 +134,14 @@ def build_process_trust(events: list[NormalizedEvent]) -> dict[int, ProcessTrust
         elif signed is False: suspicious.append("unsigned_executable"); score -= 12
         if microsoft: trusted.append("microsoft_publisher"); score += 12
         if name in SYSTEM_NAMES:
-            if is_protected_windows_path(path): trusted.append("known_system_binary_path"); score += 8
+            if is_expected_system_path(name, path): trusted.append("known_system_binary_path"); score += 8
             else: suspicious.append("system_looking_filename_outside_windows"); score -= 40
         expected = EXPECTED_PARENTS.get(name)
         if expected and parent_name:
             if parent_name in expected: trusted.append("expected_parent"); score += 8
             else: suspicious.append(f"unexpected_parent:{parent_name}"); score -= 12
+        if is_browser(parent_name) and name == parent_name and not is_user_writable(path):
+            trusted.append("browser_subprocess"); score += 15
         if is_user_writable(path): suspicious.append("user_writable_executable_path"); score -= 28
         command = (event.target or "").lower()
         if any(token in command for token in (" -enc ", " -encodedcommand ", "javascript:", "frombase64string")):

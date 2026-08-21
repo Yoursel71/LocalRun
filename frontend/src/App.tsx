@@ -11,7 +11,6 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
-  ChevronRight,
   CircleDot,
   Clipboard,
   Download,
@@ -44,8 +43,7 @@ import type {
   IOC,
   LabContext,
   Process,
-  ProcessGroup,
-  ProcessRisk,
+  ProcessProfileSummary,
   RootProcess,
   Severity,
   Summary,
@@ -55,6 +53,29 @@ import type {
   YaraMatch,
   YaraStatus,
 } from "./types";
+import {
+  SeverityBadge,
+  downloadFile,
+  fetchJSON,
+  formatDate,
+  formatTime,
+  severityOrder,
+  targetOf,
+  tones,
+} from "./ui";
+import ProcessTreePanel from "./components/ProcessTree";
+import ProcessDetailsPanel from "./components/ProcessDetails";
+import {
+  GroupedFilePanel,
+  GroupedRegistryPanel,
+  NetworkByProcessPanel,
+  SuspiciousProcesses,
+} from "./components/BehaviorPanels";
+import {
+  AttackTimeline,
+  IocExplorer,
+  SignaturePanel,
+} from "./components/Investigation";
 
 const API = "/api";
 const MAX_CLIENT_EVENTS = 3000;
@@ -84,56 +105,6 @@ const nav: {
   { id: "yara", label: "Signatures / YARA", icon: ShieldCheck },
   { id: "iocs", label: "IOCs", icon: Radar },
 ];
-const tones: Record<string, string> = {
-  process: "#ad8cff",
-  file: "#4eb8e9",
-  registry: "#f0b84c",
-  network: "#3bc89b",
-  dns: "#64d8c1",
-  image: "#b38bea",
-  persistence: "#f07d70",
-  service: "#f07d70",
-  task: "#f07d70",
-  telemetry: "#7c92aa",
-};
-const severityOrder: Record<Severity, number> = {
-  info: 0,
-  low: 1,
-  medium: 2,
-  high: 3,
-  critical: 4,
-};
-
-async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw new Error(body.detail || `${response.status} ${response.statusText}`);
-  return body as T;
-}
-function formatTime(value: string) {
-  return new Date(value).toLocaleTimeString([], {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    fractionalSecondDigits: 3,
-  });
-}
-function formatDate(value?: string | null) {
-  return value
-    ? new Date(value).toLocaleString([], {
-        dateStyle: "medium",
-        timeStyle: "short",
-      })
-    : "Unknown";
-}
-function targetOf(event: Event) {
-  return event.category === "network"
-    ? `${event.domain || event.dst_ip || event.target || "—"}${event.dst_port ? `:${event.dst_port}` : ""}`
-    : event.target || event.process_path || event.detail || "—";
-}
-
 function mergeRecentEvents(current: Event[], incoming: Event[]) {
   const merged = new Map(current.map((event) => [event.id, event]));
   incoming.forEach((event) => merged.set(event.id, event));
@@ -182,13 +153,12 @@ export default function App() {
   const [findings, setFindings] = useState<Finding[]>([]),
     [findingTotal, setFindingTotal] = useState(0),
     [chains, setChains] = useState<BehaviorChain[]>([]),
-    [risks, setRisks] = useState<ProcessRisk[]>([]),
+    [profiles, setProfiles] = useState<ProcessProfileSummary[]>([]),
     [verdict, setVerdict] = useState<Verdict | null>(null),
     [iocs, setIocs] = useState<IOC[]>([]);
   const [suppressed, setSuppressed] = useState<Finding[]>([]),
     [suppressedTotal, setSuppressedTotal] = useState(0),
     [showSuppressed, setShowSuppressed] = useState(false),
-    [processGroups, setProcessGroups] = useState<ProcessGroup[]>([]),
     [rootProcess, setRootProcess] = useState<RootProcess | null>(null),
     [yaraMatches, setYaraMatches] = useState<YaraMatch[]>([]),
     [yaraStatus, setYaraStatus] = useState<YaraStatus | null>(null);
@@ -200,7 +170,8 @@ export default function App() {
     [timelineSeverity, setTimelineSeverity] = useState<Severity | "all">("all");
   const deferredQuery = useDeferredValue(query),
     [selectedEvent, setSelectedEvent] = useState<Event | null>(null),
-    [caseOpen, setCaseOpen] = useState(false);
+    [caseOpen, setCaseOpen] = useState(false),
+    [exportOpen, setExportOpen] = useState(false);
   const [loading, setLoading] = useState(true),
     [uploading, setUploading] = useState(false),
     [error, setError] = useState(""),
@@ -308,11 +279,10 @@ export default function App() {
         setFindingTotal(triage.finding_total);
         setVerdict(triage.verdict);
         setChains(triage.chains);
-        setRisks(triage.process_risks);
+        setProfiles(triage.process_profiles || []);
         setIocs(triage.iocs);
         setSuppressed(triage.suppressed_findings);
         setSuppressedTotal(triage.suppressed_total);
-        setProcessGroups(triage.process_groups);
         setRootProcess(triage.root_process);
         setYaraMatches(triage.yara_matches);
         setYaraStatus(triage.yara_status);
@@ -377,18 +347,28 @@ export default function App() {
   }, [findings, suppressed, showSuppressed, processPid, deferredQuery]);
   const sources = Object.keys(summary?.sources || {}),
     current = analyses.find((item) => item.id === analysisId),
-    riskMap = useMemo(
-      () => new Map(risks.map((item) => [item.process_pid, item])),
-      [risks],
+    profileMap = useMemo(
+      () => new Map(profiles.map((item) => [item.pid, item])),
+      [profiles],
     );
   const backgroundObservations = useMemo(
       () => suppressed.reduce((total, item) => total + Math.max(Number(item.evidence.occurrence_count || 0), item.event_ids.length, 1), 0),
       [suppressed],
     ),
     trustedProcessesHidden = useMemo(
-      () => processGroups.filter((group) => group.trusted).reduce((total, group) => total + group.instance_count, 0),
-      [processGroups],
+      () =>
+        profiles.filter(
+          (item) =>
+            item.display_class === "trusted" || item.display_class === "background",
+        ).length,
+      [profiles],
     );
+
+  function openProcess(pid: number) {
+    setProcessPid(pid);
+    setView("process");
+    setSelectedEvent(null);
+  }
 
   async function uploadLogs(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -491,7 +471,7 @@ export default function App() {
             rootProcess={rootProcess}
             chain={chains[0] || null}
             findings={findings}
-            risks={riskMap}
+            profiles={profileMap}
             yaraCount={yaraMatches.length}
             backgroundObservations={backgroundObservations}
             trustedProcessesHidden={trustedProcessesHidden}
@@ -509,14 +489,99 @@ export default function App() {
     if (view === "suspicious")
       return (
         <>
+          <SuspiciousProcesses
+            profiles={profiles}
+            findings={findings}
+            onSelect={openProcess}
+          />
+          <ChainPanel chains={chains} />
           <FindingList
             findings={visibleFindings.filter(
               (item) => severityOrder[item.severity] >= 2,
             )}
-            title="Suspicious behavior"
+            title="Supporting findings"
           />
-          <ChainPanel chains={chains} />
           <BackgroundSummary count={suppressedTotal} showing={showSuppressed} onToggle={() => setShowSuppressed((value) => !value)} />
+        </>
+      );
+    if (view === "process") {
+      const selectedProfile = processPid ? profileMap.get(processPid) : undefined;
+      return (
+        <>
+          <ProcessTreePanel
+            variant="full"
+            profiles={profiles}
+            fallback={processes}
+            rootProcess={rootProcess}
+            selectedPid={processPid}
+            onSelect={setProcessPid}
+            onMarkSample={markSample}
+          />
+          {selectedProfile && analysisId ? (
+            <ProcessDetailsPanel
+              analysisId={analysisId}
+              profile={selectedProfile}
+              profileMap={profileMap}
+              findings={[...findings, ...suppressed]}
+              onSelectPid={setProcessPid}
+              onClose={() => setProcessPid(null)}
+            />
+          ) : (
+            <div className="panel empty">
+              Select a process in the tree to open its details panel: command
+              line, dropped files, registry, persistence, network, children,
+              and timeline.
+            </div>
+          )}
+          <EventTable
+            events={visible}
+            loading={loading}
+            title={processPid ? `Raw events · PID ${processPid}` : "Raw process events"}
+            sources={sources}
+            source={source}
+            setSource={setSource}
+            onSelect={setSelectedEvent}
+          />
+        </>
+      );
+    }
+    if (view === "file")
+      return (
+        <>
+          <GroupedFilePanel
+            events={visible}
+            profileMap={profileMap}
+            onSelect={openProcess}
+          />
+          <EventTable
+            events={visible}
+            loading={loading}
+            title="Raw file events"
+            sources={sources}
+            source={source}
+            setSource={setSource}
+            onSelect={setSelectedEvent}
+          />
+        </>
+      );
+    if (view === "network" || view === "dns")
+      return (
+        <>
+          <NetworkByProcessPanel
+            profiles={profiles}
+            kind={view}
+            onSelect={openProcess}
+          />
+          <Timeline events={visible} />
+          <EventTable
+            events={visible}
+            loading={loading}
+            title={view === "dns" ? "Raw DNS events" : "Raw network events"}
+            sources={sources}
+            source={source}
+            setSource={setSource}
+            onSelect={setSelectedEvent}
+          />
         </>
       );
     if (view === "registry")
@@ -528,6 +593,7 @@ export default function App() {
             raw={registryRaw}
             onToggleRaw={() => setRegistryRaw((value) => !value)}
           />
+          <GroupedRegistryPanel events={visible} onSelect={openProcess} />
           <EventTable
             events={visible}
             loading={loading}
@@ -581,17 +647,32 @@ export default function App() {
           />
         </>
       );
-    if (view === "iocs") return <IocTable iocs={iocs} />;
-    if (view === "yara") return <YaraPanel matches={yaraMatches} status={yaraStatus} />;
+    if (view === "iocs") return <IocExplorer iocs={iocs} onSelect={openProcess} />;
+    if (view === "yara")
+      return (
+        <SignaturePanel
+          profiles={profiles}
+          matches={yaraMatches}
+          status={yaraStatus}
+          onSelect={openProcess}
+        />
+      );
     if (view === "timeline")
       return (
-        <InvestigationTimeline
-          events={visible}
-          findings={visibleFindings}
-          severity={timelineSeverity}
-          setSeverity={setTimelineSeverity}
-          onSelect={setSelectedEvent}
-        />
+        <>
+          <AttackTimeline
+            events={visible}
+            profiles={profiles}
+            onSelect={openProcess}
+          />
+          <InvestigationTimeline
+            events={visible}
+            findings={visibleFindings}
+            severity={timelineSeverity}
+            setSeverity={setTimelineSeverity}
+            onSelect={setSelectedEvent}
+          />
+        </>
       );
     return (
       <>
@@ -725,9 +806,55 @@ export default function App() {
                 </button>
               )}
             </label>
-            <button className="quiet-button" onClick={exportCSV}>
-              <Download size={15} /> Export
-            </button>
+            <div className="export-wrap">
+              <button
+                className="quiet-button"
+                onClick={() => setExportOpen((value) => !value)}
+              >
+                <Download size={15} /> Export <ChevronDown size={13} />
+              </button>
+              {exportOpen && (
+                <div className="export-menu">
+                  <button
+                    onClick={() => {
+                      exportCSV();
+                      setExportOpen(false);
+                    }}
+                  >
+                    <FileCode2 size={13} /> Events CSV
+                    <span>current view</span>
+                  </button>
+                  <button
+                    disabled={!analysisId}
+                    onClick={() => {
+                      if (analysisId)
+                        downloadFile(
+                          `${API}/analyses/${analysisId}/report?format=markdown`,
+                          "localrun-report.md",
+                        ).catch((e) => setError(e.message));
+                      setExportOpen(false);
+                    }}
+                  >
+                    <Clipboard size={13} /> Investigation report
+                    <span>Markdown</span>
+                  </button>
+                  <button
+                    disabled={!analysisId}
+                    onClick={() => {
+                      if (analysisId)
+                        downloadFile(
+                          `${API}/analyses/${analysisId}/sigma?download=true`,
+                          "localrun-sigma.yml",
+                        ).catch((e) => setError(e.message));
+                      setExportOpen(false);
+                    }}
+                  >
+                    <ShieldAlert size={13} /> Sigma rules
+                    <span>derived detections</span>
+                  </button>
+                </div>
+              )}
+            </div>
             <input
               ref={logInput}
               hidden
@@ -854,15 +981,17 @@ export default function App() {
               health={health}
               onImport={() => contextInput.current?.click()}
             />
-            <ProcessTree
-              processes={processes}
-              risks={riskMap}
-              groups={processGroups}
-              rootProcess={rootProcess}
-              selectedPid={processPid}
-              onSelect={setProcessPid}
-              onMarkSample={markSample}
-            />
+            {view !== "process" && (
+              <ProcessTreePanel
+                variant="compact"
+                profiles={profiles}
+                fallback={processes}
+                rootProcess={rootProcess}
+                selectedPid={processPid}
+                onSelect={setProcessPid}
+                onMarkSample={markSample}
+              />
+            )}
             <IocPanel iocs={iocs} />
           </aside>
           {selectedEvent && (
@@ -877,26 +1006,12 @@ export default function App() {
   );
 }
 
-function SeverityBadge({
-  severity,
-  score,
-}: {
-  severity: Severity;
-  score?: number;
-}) {
-  return (
-    <span className={`severity severity-${severity}`}>
-      {severity}
-      {score !== undefined ? ` ${score}` : ""}
-    </span>
-  );
-}
 function VerdictPanel({
   verdict,
   rootProcess,
   chain,
   findings,
-  risks,
+  profiles,
   yaraCount,
   backgroundObservations,
   trustedProcessesHidden,
@@ -907,7 +1022,7 @@ function VerdictPanel({
   rootProcess: RootProcess | null;
   chain: BehaviorChain | null;
   findings: Finding[];
-  risks: Map<number, ProcessRisk>;
+  profiles: Map<number, ProcessProfileSummary>;
   yaraCount: number;
   backgroundObservations: number;
   trustedProcessesHidden: number;
@@ -947,7 +1062,7 @@ function VerdictPanel({
           <h3>Primary behavior</h3>
           <div className="behavior-root"><b>{behaviorRoot?.name || "No sample selected"}</b>{behaviorRoot && <small>PID {behaviorRoot.pid}</small>}</div>
           {children.map((process) => {
-            const risk = risks.get(process.pid);
+            const risk = profiles.get(process.pid);
             return <div className="behavior-child" key={process.pid}><span>└─</span><b>{process.name || "process"}</b>{risk && <SeverityBadge severity={risk.severity} />}</div>;
           })}
           {!!behaviorSteps.length && <ul>{behaviorSteps.map((step) => <li key={step}>{step}</li>)}</ul>}
@@ -1022,23 +1137,6 @@ function BackgroundSummary({ count, showing, onToggle }: { count: number; showin
   );
 }
 
-function YaraPanel({ matches, status }: { matches: YaraMatch[]; status: YaraStatus | null }) {
-  return (
-    <div className="panel finding-panel">
-      <div className="panel-title"><div><ShieldCheck size={16} /><strong>Defensive YARA matches</strong><span>{matches.length}</span></div></div>
-      <p className="panel-note">Rules loaded: {status?.rules_loaded ?? 0} · Compilation errors: {status?.compilation_errors.length ?? 0} · {status?.available ? "scanner available" : "install localrun[yara] to enable scanning"}</p>
-      <div className="finding-list">
-        {matches.map((match) => (
-          <article className="finding-card" key={`${match.sha256}-${match.namespace}-${match.rule}`}>
-            <SeverityBadge severity={match.severity} score={match.score} />
-            <div><h3>{match.rule}</h3><p>{String(match.meta.description || "Defensive YARA rule matched the artifact.")}</p><code>{match.file}</code><small>SHA-256 {match.sha256}</small></div>
-          </article>
-        ))}
-        {!matches.length && <div className="empty">No YARA matches. Files are never executed by this scanner.</div>}
-      </div>
-    </div>
-  );
-}
 function ChainPanel({ chains }: { chains: BehaviorChain[] }) {
   const renderedChains = chains.slice(0, 200);
   return (
@@ -1119,49 +1217,6 @@ function RegistryTriage({
         </button>
       </div>
     </>
-  );
-}
-function IocTable({ iocs }: { iocs: IOC[] }) {
-  const renderedIocs = iocs.slice(0, MAX_RENDERED_EVENTS);
-  return (
-    <div className="panel ioc-table-panel">
-      <div className="panel-title">
-        <div>
-          <Radar size={16} />
-          <strong>Indicators and investigation pivots</strong>
-          <span>{iocs.length}</span>
-        </div>
-      </div>
-      <div className="ioc-table-head">
-        <span>RISK</span>
-        <span>TYPE</span>
-        <span>VALUE</span>
-        <span>FIRST / LAST SEEN</span>
-        <span>PROCESS / FINDINGS</span>
-      </div>
-      {renderedIocs.map((item) => (
-        <div className="ioc-table-row" key={`${item.type}-${item.value}`}>
-          <SeverityBadge severity={item.risk_level} />
-          <b>{item.type.replace("_", " ")}</b>
-          <code title={item.value}>{item.value}</code>
-          <small>
-            {formatDate(item.first_seen)}
-            <br />
-            {formatDate(item.last_seen)}
-          </small>
-          <small>
-            {item.processes
-              .map((process) => `${process.name || "process"} (${process.pid})`)
-              .join(", ") || "unattributed"}
-            <br />
-            {item.finding_count} finding(s)
-          </small>
-        </div>
-      ))}
-      {!iocs.length && (
-        <div className="empty">No IOC objects were derived.</div>
-      )}
-    </div>
   );
 }
 function InvestigationTimeline({
@@ -1509,171 +1564,6 @@ function LabPosture({
         <FileUp size={13} />
         {lab?.present ? "Replace lab metadata" : "Import lab metadata"}
       </button>
-    </div>
-  );
-}
-function ProcessTree({
-  processes,
-  risks,
-  groups,
-  rootProcess,
-  selectedPid,
-  onSelect,
-  onMarkSample,
-}: {
-  processes: Process[];
-  risks: Map<number, ProcessRisk>;
-  groups: ProcessGroup[];
-  rootProcess: RootProcess | null;
-  selectedPid: number | null;
-  onSelect: (pid: number | null) => void;
-  onMarkSample: (pid: number) => void;
-}) {
-  const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
-  const [showSystem, setShowSystem] = useState(false),
-    [showTrusted, setShowTrusted] = useState(false),
-    [onlySuspicious, setOnlySuspicious] = useState(false);
-  const prioritized = useMemo(() => {
-    const byPid = new Map(processes.map((process) => [process.pid, process]));
-    const keep = new Set<number>();
-    processes.forEach((process) => {
-      const risk = risks.get(process.pid),
-        system = (process.path || "").toLowerCase().startsWith("c:\\windows\\"),
-        trusted = (risk?.trust_score || 0) >= 75,
-        suspicious = (risk?.score || 0) >= 40,
-        sample = risk?.sample_tree || process.pid === rootProcess?.pid;
-      if (sample || suspicious || (!onlySuspicious && ((!system && !trusted) || showSystem && system || showTrusted && trusted))) keep.add(process.pid);
-    });
-    [...keep].forEach((pid) => {
-      let parent = byPid.get(pid)?.ppid;
-      while (parent && byPid.has(parent) && !keep.has(parent)) { keep.add(parent); parent = byPid.get(parent)?.ppid; }
-    });
-    return processes.filter((process) => keep.has(process.pid));
-  }, [processes, risks, rootProcess, showSystem, showTrusted, onlySuspicious]);
-  const rows = useMemo(() => {
-    const byParent = new Map<number, Process[]>(),
-      known = new Set(prioritized.map((process) => process.pid)),
-      roots: Process[] = [];
-    prioritized.forEach((process) => {
-      if (
-        !process.ppid ||
-        !known.has(process.ppid) ||
-        process.ppid === process.pid
-      )
-        roots.push(process);
-      else
-        byParent.set(process.ppid, [
-          ...(byParent.get(process.ppid) || []),
-          process,
-        ]);
-    });
-    const result: { process: Process; depth: number; children: boolean }[] = [],
-      visited = new Set<Process>();
-    const visit = (process: Process, depth: number) => {
-      if (visited.has(process)) return;
-      visited.add(process);
-      const children = byParent.get(process.pid) || [];
-      result.push({ process, depth, children: !!children.length });
-      if (!collapsed.has(process.pid))
-        children.forEach((child) => visit(child, depth + 1));
-    };
-    roots.forEach((process) => visit(process, 0));
-    prioritized.forEach((process) => visit(process, 0));
-    return result;
-  }, [prioritized, collapsed]);
-  const renderedRows = rows.slice(-1000);
-  return (
-    <div className="panel process-panel">
-      <div className="panel-title">
-        <div>
-          <GitBranch size={16} />
-          <strong>Process tree</strong>
-          <span>{processes.length}</span>
-        </div>
-      </div>
-      <div className="tree-filters">
-        <button className={showSystem ? "active" : ""} onClick={() => setShowSystem((value) => !value)}>System</button>
-        <button className={showTrusted ? "active" : ""} onClick={() => setShowTrusted((value) => !value)}>Trusted</button>
-        <button className={onlySuspicious ? "active" : ""} onClick={() => setOnlySuspicious((value) => !value)}>Only suspicious</button>
-      </div>
-      {!!groups.filter((group) => group.trusted && group.instance_count > 1).length && (
-        <details className="process-groups"><summary>Background process groups</summary>{groups.filter((group) => group.trusted && group.instance_count > 1).slice(0, 8).map((group) => <div key={group.name || group.pids.join("-")}><b>{group.name}</b><span>{group.instance_count} instances · {group.event_count.toLocaleString()} events</span></div>)}</details>
-      )}
-      <div className="tree">
-        {renderedRows.map(({ process, depth, children }, index) => {
-          const risk = risks.get(process.pid);
-          const timing = risk
-            ? `Started: ${formatDate(risk.start_timestamp)}\nStopped: ${formatDate(risk.stop_timestamp)}`
-            : "";
-          return (
-            <div
-              className={`tree-row risk-tree-row ${selectedPid === process.pid ? "selected" : ""}`}
-              style={{ paddingLeft: 7 + depth * 16 }}
-              key={`${process.pid}-${index}`}
-            >
-              <button
-                className="tree-toggle"
-                disabled={!children}
-                onClick={() =>
-                  setCollapsed((current) => {
-                    const next = new Set(current);
-                    next.has(process.pid)
-                      ? next.delete(process.pid)
-                      : next.add(process.pid);
-                    return next;
-                  })
-                }
-              >
-                {children ? (
-                  collapsed.has(process.pid) ? (
-                    <ChevronRight size={11} />
-                  ) : (
-                    <ChevronDown size={11} />
-                  )
-                ) : null}
-              </button>
-              <button
-                className="process-select"
-                onClick={() =>
-                  onSelect(selectedPid === process.pid ? null : process.pid)
-                }
-                title={`${process.command_line || ""}\n${process.path || ""}\n${timing}`}
-              >
-                <div className="proc-icon">
-                  <TerminalSquare size={13} />
-                </div>
-                <div>
-                  <strong>{process.name}</strong>
-                  <small>
-                    PID {process.pid}
-                    {process.ppid ? ` · PPID ${process.ppid}` : ""}
-                  </small>
-                  <em>
-                    {process.command_line || process.path || "No command line"}
-                  </em>
-                  {risk && (
-                    <em>
-                      {risk.finding_count} finding(s)
-                      {risk.sha256
-                        ? ` · SHA-256 ${risk.sha256.slice(0, 10)}…`
-                        : ""}
-                    </em>
-                  )}
-                  {risk && <em>Trust {risk.trust_score}/100{risk.publisher ? ` · ${risk.publisher}` : ""}{risk.sample_tree ? " · sample tree" : ""}</em>}
-                  {process.pid === rootProcess?.pid && <em>Sample root {rootProcess.inferred ? "(inferred)" : "(selected)"}</em>}
-                </div>
-                {risk && (
-                  <SeverityBadge severity={risk.severity} score={risk.score} />
-                )}
-              </button>
-              {process.pid !== rootProcess?.pid && <button className="mark-sample" onClick={() => onMarkSample(process.pid)} title="Prioritize this process and its descendants">Mark sample</button>}
-            </div>
-          );
-        })}
-        {!processes.length && (
-          <div className="empty small">No process-create events.</div>
-        )}
-      </div>
     </div>
   );
 }

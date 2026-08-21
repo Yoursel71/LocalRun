@@ -159,6 +159,7 @@ export interface TriageResponse {
   trust_contexts: Record<string, ProcessTrust>;
   process_groups: ProcessGroup[];
   root_process: RootProcess | null;
+  process_profiles: ProcessProfileSummary[];
   yara_matches: YaraMatch[];
   yara_status: YaraStatus;
 }
@@ -277,6 +278,131 @@ export interface RootProcess {
   name: string | null;
   path: string | null;
   inferred: boolean;
+}
+
+export type ProcessVerdict = "clean" | "none" | "suspicious" | "malicious";
+export type DisplayClass =
+  | "sample"
+  | "suspicious"
+  | "active"
+  | "trusted"
+  | "background";
+
+export interface ProcessProfileSummary {
+  pid: number;
+  ppid: number | null;
+  name: string | null;
+  image_path: string | null;
+  command_line: string | null;
+  username: string | null;
+  start_time: string | null;
+  end_time: string | null;
+  state: "running" | "terminated" | "pre-existing" | "unknown";
+  parent_name: string | null;
+  children: number[];
+  counters: Record<string, number>;
+  score: number;
+  severity: Severity;
+  verdict: ProcessVerdict;
+  trust_score: number;
+  signed: boolean | null;
+  signature_valid: string;
+  publisher: string | null;
+  signer_subject: string | null;
+  sha256: string | null;
+  sample_tree: boolean;
+  is_root: boolean;
+  interpreter: boolean;
+  tags: string[];
+  yara: ProfileYaraHit[];
+  relevant: boolean;
+  relevance_reasons: string[];
+  display_class: DisplayClass;
+  finding_count: number;
+  background_finding_count: number;
+  first_activity: string | null;
+  last_activity: string | null;
+}
+
+export interface ProfileYaraHit {
+  rule: string;
+  namespace: string;
+  severity: Severity;
+  score: number;
+  description: string;
+  sha256: string | null;
+  file: string | null;
+}
+
+export interface FileActivityRow {
+  path: string;
+  extension: string;
+  created: number;
+  modified: number;
+  deleted: number;
+  renamed: number;
+  executed: number;
+  module_loads: number;
+  high_interest: boolean;
+  user_writable: boolean;
+  sha256: string | null;
+  first_seen: string | null;
+  last_seen: string | null;
+  yara: ProfileYaraHit[];
+}
+
+export interface RegistryActivityRow {
+  key: string;
+  value_name: string | null;
+  operation: string;
+  count: number;
+  persistence: string | null;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface DnsActivityRow {
+  domain: string;
+  count: number;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface ConnectionActivityRow {
+  remote: string;
+  port: number | null;
+  protocol: string | null;
+  connect_count: number;
+  traffic_count: number;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface ModuleActivityRow {
+  path: string;
+  count: number;
+  user_writable: boolean;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface ProfileTimelineEntry {
+  timestamp: string;
+  kind: string;
+  title: string;
+  detail: string | null;
+  event_id: number | null;
+}
+
+export interface ProcessProfileDetail extends ProcessProfileSummary {
+  files: FileActivityRow[];
+  registry: RegistryActivityRow[];
+  persistence: RegistryActivityRow[];
+  dns: DnsActivityRow[];
+  connections: ConnectionActivityRow[];
+  modules: ModuleActivityRow[];
+  timeline: ProfileTimelineEntry[];
+  finding_ids: string[];
 }
 
 export interface YaraMatch {

@@ -49,6 +49,11 @@ SPECS = {
     "UNSIGNED_USER_EXEC": _spec("UNSIGNED_USER_EXEC", "Unsigned executable launched from a user-writable path", "Authenticode context indicates that a user-writable executable is unsigned.", "high", 30, "process"),
     "POWERSHELL_ENCODED": _spec("POWERSHELL_ENCODED", "PowerShell encoded command", "PowerShell used an encoded-command argument, which is noteworthy and often used to obscure intent.", "high", 36, "process"),
     "POWERSHELL_OBFUSCATED": _spec("POWERSHELL_OBFUSCATED", "Long or obfuscated PowerShell command", "PowerShell used a long command line or multiple common obfuscation constructs.", "medium", 25, "process"),
+    "POWERSHELL_HIDDEN": _spec("POWERSHELL_HIDDEN", "Hidden PowerShell window", "PowerShell was started with a hidden window style, which conceals execution from the user.", "medium", 22, "process"),
+    "ATTRIB_HIDE": _spec("ATTRIB_HIDE", "File hidden with attrib +h/+s", "attrib was used to add hidden or system attributes, a common way to conceal dropped files.", "medium", 22, "process"),
+    "DOWNLOAD_TOOL_EXEC": _spec("DOWNLOAD_TOOL_EXEC", "Built-in download tool usage", "certutil, bitsadmin, curl, or wget was used in a way associated with retrieving or decoding remote content.", "medium", 28, "process"),
+    "SHADOW_COPY_DELETE": _spec("SHADOW_COPY_DELETE", "Volume shadow copy deletion", "A command attempted to delete volume shadow copies, which destroys recovery points and is a strong destructive-behavior signal.", "high", 48, "process"),
+    "REG_TOOL_RUNKEY": _spec("REG_TOOL_RUNKEY", "Run key set via reg.exe", "reg.exe added a value under a CurrentVersion\\Run key, establishing startup persistence from the command line.", "medium", 26, "persistence"),
     "LOLBIN_MSHTA": _spec("LOLBIN_MSHTA", "Suspicious mshta usage", "mshta executed script, URL, or inline protocol content.", "high", 34, "process"),
     "LOLBIN_REGSVR32": _spec("LOLBIN_REGSVR32", "Suspicious regsvr32 usage", "regsvr32 used arguments associated with remote or scriptlet execution.", "high", 34, "process"),
     "LOLBIN_RUNDLL32": _spec("LOLBIN_RUNDLL32", "Suspicious rundll32 usage", "rundll32 used a URL, script protocol, or user-writable image path.", "medium", 28, "process"),
@@ -216,9 +221,24 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             if name in {"powershell.exe", "pwsh.exe"}:
                 if re.search(r"(?:-|/)(?:enc|encodedcommand)\b", command):
                     findings.append(finding(SPECS["POWERSHELL_ENCODED"], event, evidence={"command_line": event.target}))
+                if re.search(r"(?:-|/)w(?:indowstyle)?\s+hidden", command):
+                    findings.append(finding(SPECS["POWERSHELL_HIDDEN"], event, evidence={"command_line": event.target}))
                 obfuscation = sum(token in command for token in ("frombase64string", "iex(", "invoke-expression", "`", "${", "-join", "[char]"))
                 if len(command) >= 350 or obfuscation >= 2:
                     findings.append(finding(SPECS["POWERSHELL_OBFUSCATED"], event, evidence={"command_length": len(command), "indicators": obfuscation}))
+
+            if name == "attrib.exe" and re.search(r"\+\s*[hs]\b", command):
+                findings.append(finding(SPECS["ATTRIB_HIDE"], event, evidence={"command_line": event.target}))
+            if (
+                (name == "certutil.exe" and any(token in command for token in ("urlcache", "-decode", "/decode")))
+                or (name == "bitsadmin.exe" and "/transfer" in command)
+                or (name in {"curl.exe", "wget.exe"} and "http" in command)
+            ):
+                findings.append(finding(SPECS["DOWNLOAD_TOOL_EXEC"], event, evidence={"command_line": event.target}))
+            if ("vssadmin" in command and "delete" in command and "shadows" in command) or ("shadowcopy" in command and "delete" in command):
+                findings.append(finding(SPECS["SHADOW_COPY_DELETE"], event, evidence={"command_line": event.target}))
+            if name == "reg.exe" and re.search(r"\badd\b", command) and "\\currentversion\\run" in command:
+                findings.append(finding(SPECS["REG_TOOL_RUNKEY"], event, evidence={"command_line": event.target}))
 
             if name in LOLBINS and any(token in command for token in LOLBINS[name]):
                 findings.append(finding(SPECS[{"mshta.exe": "LOLBIN_MSHTA", "regsvr32.exe": "LOLBIN_REGSVR32", "rundll32.exe": "LOLBIN_RUNDLL32"}[name]], event, evidence={"command_line": event.target}))

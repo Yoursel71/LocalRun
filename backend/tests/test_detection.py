@@ -305,6 +305,23 @@ def test_unsigned_appdata_and_masquerading_system_name_remain_high_signal():
     assert result.root_process and result.root_process["pid"] in {840, 841}
 
 
+def test_windows_root_binary_is_not_masqueraded():
+    rows = [
+        event(0, "process", "create", pid=980, ppid=612, name="explorer.exe", path=r"C:\Windows\explorer.exe", target="explorer.exe", detail='{"signed":true,"signature_valid":"true","publisher":"Microsoft Windows"}'),
+        event(1, "process", "create", pid=985, ppid=980, name="explorer.exe", path=r"C:\Users\admin\AppData\Roaming\explorer.exe", target="explorer.exe", detail='{"signed":false,"signature_valid":"false"}'),
+    ]
+    analysis_id = create_analysis("windows-root-binary-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    legit = next(item for item in result.process_risks if item.process_pid == 980)
+    assert "system_looking_filename_outside_windows" not in legit.suspicious_context
+    assert legit.score < 20
+    # A real masquerade from AppData is still flagged.
+    fake = next(item for item in result.process_risks if item.process_pid == 985)
+    assert "system_looking_filename_outside_windows" in fake.suspicious_context
+    assert any(item.rule_id == "SYSTEM_NAME_MASQUERADE" and item.process_pid == 985 for item in result.findings)
+
+
 def test_cross_pid_sample_chain_and_root_selection():
     analysis_id = create_analysis("cross-pid-root-fixture", suspicious_events())
     with TestClient(app) as client:
