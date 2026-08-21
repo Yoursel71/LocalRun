@@ -381,6 +381,14 @@ export default function App() {
       () => new Map(risks.map((item) => [item.process_pid, item])),
       [risks],
     );
+  const backgroundObservations = useMemo(
+      () => suppressed.reduce((total, item) => total + Math.max(Number(item.evidence.occurrence_count || 0), item.event_ids.length, 1), 0),
+      [suppressed],
+    ),
+    trustedProcessesHidden = useMemo(
+      () => processGroups.filter((group) => group.trusted).reduce((total, group) => total + group.instance_count, 0),
+      [processGroups],
+    );
 
   async function uploadLogs(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -478,11 +486,17 @@ export default function App() {
     if (view === "overview")
       return (
         <>
-          <VerdictPanel verdict={verdict} />
-          <BackgroundSummary
-            count={suppressedTotal}
-            showing={showSuppressed}
-            onToggle={() => setShowSuppressed((value) => !value)}
+          <VerdictPanel
+            verdict={verdict}
+            rootProcess={rootProcess}
+            chain={chains[0] || null}
+            findings={findings}
+            risks={riskMap}
+            yaraCount={yaraMatches.length}
+            backgroundObservations={backgroundObservations}
+            trustedProcessesHidden={trustedProcessesHidden}
+            showingBackground={showSuppressed}
+            onToggleBackground={() => setShowSuppressed((value) => !value)}
           />
           <FindingList
             findings={visibleFindings.slice(0, 6)}
@@ -877,9 +891,42 @@ function SeverityBadge({
     </span>
   );
 }
-function VerdictPanel({ verdict }: { verdict: Verdict | null }) {
+function VerdictPanel({
+  verdict,
+  rootProcess,
+  chain,
+  findings,
+  risks,
+  yaraCount,
+  backgroundObservations,
+  trustedProcessesHidden,
+  showingBackground,
+  onToggleBackground,
+}: {
+  verdict: Verdict | null;
+  rootProcess: RootProcess | null;
+  chain: BehaviorChain | null;
+  findings: Finding[];
+  risks: Map<number, ProcessRisk>;
+  yaraCount: number;
+  backgroundObservations: number;
+  trustedProcessesHidden: number;
+  showingBackground: boolean;
+  onToggleBackground: () => void;
+}) {
   if (!verdict)
     return <div className="panel empty">Analysis score is loading.</div>;
+  const chainFindings = new Set(chain?.findings || []),
+    evidence = findings.filter((item) => chainFindings.has(item.id));
+  const behaviorSteps = [
+    evidence.some((item) => item.rule_id === "FILE_APPDATA_DROP" || item.rule_id === "PROC_APPDATA_EXEC") && "Dropped into AppData",
+    evidence.some((item) => ["FILE_DROP_EXECUTED", "FILE_RENAME_EXECUTED"].includes(item.rule_id)) && "Executed",
+    evidence.some((item) => item.category === "persistence") && "Startup persistence",
+    evidence.some((item) => item.category === "network" || item.category === "dns") && "Network activity",
+  ].filter(Boolean) as string[];
+  const chainProcesses = chain?.processes || [],
+    behaviorRoot = chainProcesses[0] || rootProcess,
+    children = chainProcesses.slice(1);
   return (
     <div className="panel verdict-panel">
       <div
@@ -892,22 +939,24 @@ function VerdictPanel({ verdict }: { verdict: Verdict | null }) {
         <span>/100</span>
       </div>
       <div className="verdict-copy">
-        <span>ANALYSIS VERDICT</span>
-        <h2>{verdict.level}</h2>
+        <span>VERDICT</span>
+        <h2>{verdict.level.toUpperCase()} <small>{verdict.score}/100</small></h2>
+        <strong className="confidence">Confidence: {verdict.confidence[0].toUpperCase() + verdict.confidence.slice(1)}</strong>
         <p>{verdict.explanation}</p>
-        <div className="verdict-facts">
-          <b>Confidence: {verdict.confidence}</b>
-          <b>{verdict.high_critical_findings} high/critical</b>
-          <b>{verdict.suspicious_processes} suspicious processes</b>
-          <b>{verdict.persistence_findings} persistence</b>
-          <b>{verdict.network_indicators} network indicators</b>
-          <b>{verdict.suppressed_findings} background observations</b>
+        <div className="primary-behavior">
+          <h3>Primary behavior</h3>
+          <div className="behavior-root"><b>{behaviorRoot?.name || "No sample selected"}</b>{behaviorRoot && <small>PID {behaviorRoot.pid}</small>}</div>
+          {children.map((process) => {
+            const risk = risks.get(process.pid);
+            return <div className="behavior-child" key={process.pid}><span>└─</span><b>{process.name || "process"}</b>{risk && <SeverityBadge severity={risk.severity} />}</div>;
+          })}
+          {!!behaviorSteps.length && <ul>{behaviorSteps.map((step) => <li key={step}>{step}</li>)}</ul>}
         </div>
-        {!!verdict.primary_reasons.length && (
-          <ol className="primary-reasons">
-            {verdict.primary_reasons.map((reason) => <li key={reason}>{reason}</li>)}
-          </ol>
-        )}
+      </div>
+      <div className="verdict-side-facts">
+        <div><span>YARA</span><b>{yaraCount} match{yaraCount === 1 ? "" : "es"}</b></div>
+        <div><span>Background</span><b>{backgroundObservations.toLocaleString()} observations collapsed</b><small>{trustedProcessesHidden.toLocaleString()} trusted system processes hidden</small></div>
+        <button className="quiet-button" onClick={onToggleBackground}>{showingBackground ? "Hide background" : "Show background"}</button>
       </div>
     </div>
   );

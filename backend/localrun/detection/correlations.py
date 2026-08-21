@@ -140,6 +140,7 @@ def build_chains(events: list[NormalizedEvent], findings: list[Finding], root_pi
         event_ids = sorted({event_id for item in meaningful for event_id in item.event_ids})
         started, ended = min(item.timestamp for item in meaningful), max(item.timestamp for item in meaningful)
         involved_pids = {item.process_pid for item in meaningful if item.process_pid}
+        if pid in processes: involved_pids.add(pid)
         ordered_processes = sorted(
             (processes[value] for value in involved_pids if value in processes),
             key=lambda event: event.timestamp,
