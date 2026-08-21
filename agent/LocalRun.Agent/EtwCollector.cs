@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers;
+using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
 using Microsoft.Diagnostics.Tracing.Session;
 
 namespace LocalRun.Agent;
@@ -12,8 +14,13 @@ internal sealed class EtwCollector : IDisposable
     private readonly Action<TelemetryEvent> emit;
     private readonly CancellationToken cancellationToken;
     private readonly int ownProcessId = Environment.ProcessId;
+    private readonly ConcurrentDictionary<string, byte> kernelEventNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> dnsEventNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TelemetryCounters counters = new();
     private TraceEventSession? session;
     private Task? processingTask;
+    private Task? diagnosticsTask;
+    private CancellationTokenSource? diagnosticsCancellation;
 
     public EtwCollector(Action<TelemetryEvent> emit, CancellationToken cancellationToken)
     {
@@ -35,27 +42,45 @@ internal sealed class EtwCollector : IDisposable
             KernelTraceEventParser.Keywords.Registry |
             KernelTraceEventParser.Keywords.NetworkTCPIP);
         session.EnableProvider("Microsoft-Windows-DNS-Client", TraceEventLevel.Informational, ulong.MaxValue);
-        session.Source.Kernel.All += OnKernelEvent;
+
+        var kernel = session.Source.Kernel;
+        kernel.All += OnKernelEvent;
+        kernel.ProcessStartGroup += data => HandleProcess(data, "create");
+        kernel.ProcessEndGroup += data => HandleProcess(data, "terminate");
+        kernel.FileIOCreate += HandleFileCreate;
+        kernel.FileIOFileCreate += data => HandleFile(data, "create");
+        kernel.FileIOWrite += data => HandleFile(data, "write");
+        kernel.FileIORename += data => HandleFile(data, "rename");
+        kernel.FileIODelete += data => HandleFile(data, "delete");
+        kernel.FileIOFileDelete += data => HandleFile(data, "delete");
+        kernel.TcpIpConnect += data => HandleNetwork(data, "tcp", "connect");
+        kernel.TcpIpConnectIPV6 += data => HandleNetwork(data, "tcp", "connect");
+        kernel.TcpIpSend += data => HandleNetwork(data, "tcp", "send");
+        kernel.TcpIpSendIPV6 += data => HandleNetwork(data, "tcp", "send");
+        kernel.TcpIpRecv += data => HandleNetwork(data, "tcp", "receive");
+        kernel.TcpIpRecvIPV6 += data => HandleNetwork(data, "tcp", "receive");
+        kernel.UdpIpSend += data => HandleNetwork(data, "udp", "send");
+        kernel.UdpIpSendIPV6 += data => HandleNetwork(data, "udp", "send");
+        kernel.UdpIpRecv += data => HandleNetwork(data, "udp", "receive");
+        kernel.UdpIpRecvIPV6 += data => HandleNetwork(data, "udp", "receive");
+        kernel.ImageLoadGroup += HandleImage;
         session.Source.Dynamic.All += OnDynamicEvent;
+
+        diagnosticsCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        diagnosticsTask = Task.Run(() => MonitorTelemetryAsync(diagnosticsCancellation.Token), diagnosticsCancellation.Token);
         processingTask = Task.Run(() => session.Source.Process(), cancellationToken);
     }
 
     private void OnKernelEvent(TraceEvent data)
     {
+        LogKernelEventName(data.EventName);
         if (data.ProcessID == ownProcessId) return;
         try
         {
-            var name = data.EventName;
-            if (name.Contains("Process/Start", StringComparison.OrdinalIgnoreCase)) EmitProcess(data, "create");
-            else if (name.Contains("Process/Stop", StringComparison.OrdinalIgnoreCase)) EmitProcess(data, "terminate");
-            else if (name.Contains("FileIO/Write", StringComparison.OrdinalIgnoreCase)) EmitFile(data, "write");
-            else if (name.Contains("FileIO/Rename", StringComparison.OrdinalIgnoreCase)) EmitFile(data, "rename");
-            else if (name.Contains("FileIO/Delete", StringComparison.OrdinalIgnoreCase) || name.Contains("FileIO/FileDelete", StringComparison.OrdinalIgnoreCase)) EmitFile(data, "delete");
-            else if (name.Contains("FileIO/FileCreate", StringComparison.OrdinalIgnoreCase) || IsCreatedFile(data)) EmitFile(data, "create");
-            else if (name.Contains("Registry/", StringComparison.OrdinalIgnoreCase)) EmitRegistry(data);
-            else if (name.Contains("TcpIp/Connect", StringComparison.OrdinalIgnoreCase)) EmitNetwork(data, "tcp", "connect");
-            else if (name.Contains("UdpIp/Send", StringComparison.OrdinalIgnoreCase)) EmitNetwork(data, "udp", "send");
-            else if (name.Contains("Image/Load", StringComparison.OrdinalIgnoreCase)) EmitImage(data);
+            // Typed parser callbacks above handle other categories. Keeping registry on All
+            // preserves its broad event coverage without emitting typed events twice.
+            if (EtwEventNameMatcher.MatchKernelEvent(data.EventName)?.Category == "registry")
+                EmitRegistry(data);
         }
         catch (Exception exception)
         {
@@ -66,17 +91,48 @@ internal sealed class EtwCollector : IDisposable
     private void OnDynamicEvent(TraceEvent data)
     {
         if (!data.ProviderName.Equals("Microsoft-Windows-DNS-Client", StringComparison.OrdinalIgnoreCase)) return;
-        var domain = Text(data, "QueryName", "Name", "HostName");
-        if (string.IsNullOrWhiteSpace(domain)) return;
-        emit(new TelemetryEvent
+        try
         {
-            Timestamp = Timestamp(data), Category = "dns", Action = "query",
-            ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, Domain = domain,
-            Metadata = new() { ["event_name"] = data.EventName, ["event_id"] = data.ID }
+            LogDnsEvent(data);
+            if (!EtwEventNameMatcher.IsDnsQueryEvent(data.EventName, (int)data.ID)) return;
+            var domain = Text(data, "QueryName", "HostName", "Name", "DnsQueryName", "Query", "QueryString", "RecordName", "NodeName", "OriginalName");
+            if (string.IsNullOrWhiteSpace(domain)) return;
+            Publish(new TelemetryEvent
+            {
+                Timestamp = Timestamp(data), Category = "dns", Action = "query",
+                ProcessId = Integer(data, "ClientPID", "ClientProcessId", "ProcessId") ?? ValidPid(data.ProcessID),
+                ProcessName = data.ProcessName, Domain = domain.Trim().TrimEnd('.'),
+                Metadata = new() { ["event_name"] = data.EventName, ["event_id"] = data.ID }
+            });
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine($"Ignored undecodable DNS ETW event {data.EventName}: {exception.Message}");
+        }
+    }
+
+    private void HandleProcess(TraceEvent data, string action) => Handle(data, () => EmitProcess(data, action));
+    private void HandleFile(TraceEvent data, string action) => Handle(data, () => EmitFile(data, action));
+    private void HandleNetwork(TraceEvent data, string protocol, string action) => Handle(data, () => EmitNetwork(data, protocol, action));
+    private void HandleImage(TraceEvent data) => Handle(data, () => EmitImage(data));
+
+    private void HandleFileCreate(FileIOCreateTraceData data)
+    {
+        Handle(data, () =>
+        {
+            if (data.CreateDisposition != CreateDisposition.OPEN_EXISTING)
+                EmitFile(data, "create");
         });
     }
 
-    private void EmitProcess(TraceEvent data, string action) => emit(new TelemetryEvent
+    private void Handle(TraceEvent data, Action handler)
+    {
+        if (data.ProcessID == ownProcessId) return;
+        try { handler(); }
+        catch (Exception exception) { Debug.WriteLine($"Ignored undecodable ETW event {data.EventName}: {exception.Message}"); }
+    }
+
+    private void EmitProcess(TraceEvent data, string action) => Publish(new TelemetryEvent
     {
         Timestamp = Timestamp(data), Category = "process", Action = action,
         ProcessId = ValidPid(data.ProcessID), ParentProcessId = Integer(data, "ParentID", "ParentProcessID"),
@@ -89,7 +145,7 @@ internal sealed class EtwCollector : IDisposable
     {
         var path = Text(data, "FileName", "OpenPath", "FilePath");
         if (string.IsNullOrWhiteSpace(path)) return;
-        emit(new TelemetryEvent
+        Publish(new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "file", Action = action,
             ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, Path = path,
@@ -112,11 +168,11 @@ internal sealed class EtwCollector : IDisposable
             ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, RegistryKey = key,
             Metadata = new() { ["value_name"] = Text(data, "ValueName"), ["etw_event"] = eventName }
         };
-        emit(item);
-        if (IsPersistenceKey(key)) emit(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
+        Publish(item);
+        if (IsPersistenceKey(key)) Publish(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
     }
 
-    private void EmitNetwork(TraceEvent data, string protocol, string action) => emit(new TelemetryEvent
+    private void EmitNetwork(TraceEvent data, string protocol, string action) => Publish(new TelemetryEvent
     {
         Timestamp = Timestamp(data), Category = "network", Action = action,
         ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, Protocol = protocol,
@@ -129,7 +185,7 @@ internal sealed class EtwCollector : IDisposable
     {
         var path = Text(data, "FileName", "ImageFileName");
         if (string.IsNullOrWhiteSpace(path)) return;
-        emit(new TelemetryEvent
+        Publish(new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "image", Action = "load", ProcessId = ValidPid(data.ProcessID),
             ProcessName = data.ProcessName, Path = path, Metadata = new() { ["etw_event"] = data.EventName }
@@ -143,7 +199,7 @@ internal sealed class EtwCollector : IDisposable
         {
             await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-            emit(new TelemetryEvent
+            Publish(new TelemetryEvent
             {
                 Category = "file", Action = "hash", ProcessId = ValidPid(processId), ProcessName = processName,
                 Path = path, Sha256 = Convert.ToHexString(hash).ToLowerInvariant()
@@ -152,11 +208,46 @@ internal sealed class EtwCollector : IDisposable
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
     }
 
-    private static bool IsCreatedFile(TraceEvent data)
+    private void Publish(TelemetryEvent item)
     {
-        if (!data.EventName.Contains("FileIO/Create", StringComparison.OrdinalIgnoreCase)) return false;
-        var disposition = Integer(data, "CreateDisposition");
-        return disposition is 0 or 2 or 3 or 4 or 5;
+        if (item.ProcessId == ownProcessId) return;
+        emit(item);
+        counters.Increment(item.Category);
+    }
+
+    private void LogKernelEventName(string eventName)
+    {
+        if (!string.IsNullOrWhiteSpace(eventName) && kernelEventNames.TryAdd(eventName, 0))
+            Console.WriteLine($"[etw] kernel event: {eventName}");
+    }
+
+    private void LogDnsEvent(TraceEvent data)
+    {
+        var eventName = string.IsNullOrWhiteSpace(data.EventName) ? $"EventID({data.ID})" : data.EventName;
+        if (dnsEventNames.TryAdd(eventName, 0))
+            Console.WriteLine($"[etw] dns event: {eventName}; payloads={string.Join(',', data.PayloadNames)}");
+    }
+
+    private async Task MonitorTelemetryAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        var started = Stopwatch.StartNew();
+        var selfCheckComplete = false;
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+            {
+                var snapshot = counters.Snapshot();
+                Console.WriteLine($"[telemetry] process={snapshot.Process} file={snapshot.File} registry={snapshot.Registry} network={snapshot.Network} dns={snapshot.Dns} image={snapshot.Image} persistence={snapshot.Persistence}");
+                if (selfCheckComplete || started.Elapsed < TimeSpan.FromSeconds(10)) continue;
+                selfCheckComplete = true;
+                if (snapshot.Registry > 100 && snapshot.Process == 0)
+                    Console.Error.WriteLine("[warning] ETW registry events are active but process telemetry is zero. Check kernel event matching.");
+                if (snapshot.Registry > 100 && snapshot.File == 0)
+                    Console.Error.WriteLine("[warning] ETW registry events are active but file telemetry is zero. Check kernel event matching.");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private static bool IsExecutable(string path) => new[] { ".exe", ".dll", ".sys", ".scr", ".com" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
@@ -181,7 +272,43 @@ internal sealed class EtwCollector : IDisposable
 
     public void Dispose()
     {
+        diagnosticsCancellation?.Cancel();
         session?.Dispose();
         try { processingTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        try { diagnosticsTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        diagnosticsCancellation?.Dispose();
     }
 }
+
+internal sealed class TelemetryCounters
+{
+    private long process;
+    private long file;
+    private long registry;
+    private long network;
+    private long dns;
+    private long image;
+    private long persistence;
+
+    public void Increment(string category)
+    {
+        switch (category)
+        {
+            case "process": Interlocked.Increment(ref process); break;
+            case "file": Interlocked.Increment(ref file); break;
+            case "registry": Interlocked.Increment(ref registry); break;
+            case "network": Interlocked.Increment(ref network); break;
+            case "dns": Interlocked.Increment(ref dns); break;
+            case "image": Interlocked.Increment(ref image); break;
+            case "persistence": Interlocked.Increment(ref persistence); break;
+        }
+    }
+
+    public TelemetryCounterSnapshot Snapshot() => new(
+        Interlocked.Read(ref process), Interlocked.Read(ref file), Interlocked.Read(ref registry),
+        Interlocked.Read(ref network), Interlocked.Read(ref dns), Interlocked.Read(ref image),
+        Interlocked.Read(ref persistence));
+}
+
+internal readonly record struct TelemetryCounterSnapshot(
+    long Process, long File, long Registry, long Network, long Dns, long Image, long Persistence);
