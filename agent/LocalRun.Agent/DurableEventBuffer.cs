@@ -33,13 +33,19 @@ internal sealed class DurableEventBuffer : IDisposable
         lock (gate)
         {
             writer.Flush();
-            return File.ReadLines(eventsPath)
-                .Skip(checked((int)Math.Min(acknowledged, int.MaxValue)))
-                .Take(maximum)
-                .Select(line => JsonSerializer.Deserialize<TelemetryEvent>(line, JsonOptions))
-                .Where(item => item is not null)
-                .Cast<TelemetryEvent>()
-                .ToList();
+            using var stream = new FileStream(
+                eventsPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            for (long skipped = 0; skipped < acknowledged && reader.ReadLine() is not null; skipped++) { }
+
+            var pending = new List<TelemetryEvent>(maximum);
+            while (pending.Count < maximum && reader.ReadLine() is { } line)
+            {
+                var item = JsonSerializer.Deserialize<TelemetryEvent>(line, JsonOptions);
+                if (item is not null) pending.Add(item);
+            }
+            return pending;
         }
     }
 
