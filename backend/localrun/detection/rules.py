@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
@@ -35,18 +36,6 @@ EXECUTABLE_EXTENSIONS = {".exe", ".dll", ".scr"}
 SCRIPT_EXTENSIONS = {".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta"}
 COMMON_PORTS = {53, 80, 123, 443, 445, 587, 993, 995, 3389}
 
-PERSISTENCE_KEYS: tuple[tuple[str, str], ...] = (
-    (r"\currentversion\run", "Run key"),
-    (r"\currentversion\runonce", "RunOnce key"),
-    (r"\winlogon", "Winlogon"),
-    ("\\services\\", "Service configuration"),
-    ("\\taskcache\\", "Task Scheduler cache"),
-    (r"image file execution options", "Image File Execution Options"),
-    (r"appinit_dlls", "AppInit DLLs"),
-    (r"\shell\open\command", "shell open command"),
-)
-
-
 def _spec(rule_id: str, title: str, description: str, severity: Severity, score: int, category: str) -> RuleSpec:
     return RuleSpec(rule_id, title, description, severity, score, category)
 
@@ -69,7 +58,7 @@ SPECS = {
     "FILE_APPDATA_DROP": _spec("FILE_APPDATA_DROP", "High-interest file created in AppData", "An executable or script was created in AppData.", "medium", 24, "file"),
     "SCRIPT_CREATED": _spec("SCRIPT_CREATED", "Script file created", "A process created a PowerShell, command, JavaScript, VBScript, or HTA file.", "low", 12, "file"),
     "NEW_EXEC_HASH": _spec("NEW_EXEC_HASH", "New executable hash available", "A newly observed executable has a SHA-256 value available for investigation.", "info", 2, "file"),
-    "REG_PERSISTENCE": _spec("REG_PERSISTENCE", "Persistence-sensitive registry change", "A process changed a registry location commonly used for startup or persistence.", "high", 32, "persistence"),
+    "REG_PERSISTENCE": _spec("REG_PERSISTENCE", "Startup/persistence registry change", "A process changed a specific registry value used for startup or persistence.", "medium", 24, "persistence"),
     "SERVICE_CREATED": _spec("SERVICE_CREATED", "Windows service created", "A new service was registered. Review its image path, account, and start type.", "medium", 24, "persistence"),
     "TASK_CREATED": _spec("TASK_CREATED", "Scheduled task created", "A scheduled task was registered and may provide recurring execution.", "medium", 24, "persistence"),
     "UNCOMMON_DEST_PORT": _spec("UNCOMMON_DEST_PORT", "Connection to an uncommon destination port", "A process contacted a destination port outside the common service set.", "low", 12, "network"),
@@ -123,9 +112,75 @@ def _extension(path: str) -> str:
         return ""
 
 
-def persistence_kind(target: str) -> str | None:
-    lowered = target.lower()
-    return next((label for needle, label in PERSISTENCE_KEYS if needle in lowered), None)
+def _registry_value_name(event: NormalizedEvent) -> str | None:
+    if not event.detail:
+        return None
+    try:
+        detail = json.loads(event.detail)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(detail, dict):
+        return None
+    value = detail.get("value_name") or detail.get("ValueName")
+    return str(value).strip() if value is not None else None
+
+
+def persistence_kind(target: str, value_name: str | None = None) -> str | None:
+    """Classify specific persistence values without flagging whole registry subtrees."""
+    path = "\\" + target.strip().replace("/", "\\").strip("\\").lower()
+    value = (value_name or "").strip().lower()
+
+    if re.search(r"\\software\\(?:wow6432node\\)?microsoft\\windows\\currentversion\\run(?:once)?(?:\\[^\\]+)?$", path):
+        return "Run/RunOnce value"
+    if re.search(r"\\software\\microsoft\\windows\\currentversion\\policies\\explorer\\run(?:\\[^\\]+)?$", path):
+        return "Explorer policy Run value"
+
+    winlogon = re.search(r"\\software\\microsoft\\windows nt\\currentversion\\winlogon(?:\\([^\\]+))?$", path)
+    if winlogon and ((winlogon.group(1) or value) in {"shell", "userinit", "taskman"}):
+        return "Winlogon startup value"
+
+    service_key = re.search(r"\\system\\(?:currentcontrolset|controlset\d{3})\\services\\[^\\]+(?:\\parameters)?(?:\\([^\\]+))?$", path)
+    if service_key and ((service_key.group(1) or value) in {"imagepath", "servicedll"}):
+        return "Service executable value"
+
+    if re.search(r"\\image file execution options\\[^\\]+\\debugger$", path) or (
+        "\\image file execution options\\" in path and value == "debugger"
+    ):
+        return "Image File Execution Options debugger"
+    if path.endswith("\\windows\\appinit_dlls") or (path.endswith("\\windows") and value == "appinit_dlls"):
+        return "AppInit DLLs value"
+    if path.endswith("\\shell\\open\\command"):
+        return "Shell open command"
+    return None
+
+
+def collapse_findings(findings: list[Finding]) -> list[Finding]:
+    """Aggregate repeated observations into one explainable finding."""
+    grouped: dict[tuple[str, int | None, str], list[Finding]] = {}
+    for item in findings:
+        key = (item.rule_id, item.process_pid, (item.target or "").strip().lower())
+        grouped.setdefault(key, []).append(item)
+
+    collapsed: list[Finding] = []
+    for (rule_id, pid, target_key), items in grouped.items():
+        ordered = sorted(items, key=lambda item: item.timestamp)
+        first, last = ordered[0], ordered[-1]
+        event_ids = sorted({event_id for item in ordered for event_id in item.event_ids})
+        evidence = dict(first.evidence)
+        if len(ordered) > 1:
+            evidence.update({
+                "occurrence_count": len(ordered),
+                "first_seen": first.timestamp.isoformat(),
+                "last_seen": last.timestamp.isoformat(),
+            })
+        collapsed.append(Finding(
+            id=stable_id(rule_id, pid, target_key), rule_id=first.rule_id,
+            title=first.title, description=first.description, severity=first.severity,
+            score=first.score, category=first.category, process_pid=first.process_pid,
+            process_name=first.process_name, target=first.target, event_ids=event_ids,
+            timestamp=first.timestamp, evidence=evidence,
+        ))
+    return sorted(collapsed, key=lambda item: (-item.score, item.timestamp, item.id))
 
 
 def evaluate_rules(events: list[NormalizedEvent]) -> list[Finding]:
@@ -173,7 +228,7 @@ def evaluate_rules(events: list[NormalizedEvent]) -> list[Finding]:
         elif event.category == "file" and event.action == "hash" and event.sha256:
             findings.append(finding(SPECS["NEW_EXEC_HASH"], event, evidence={"sha256": event.sha256}))
         elif event.category in {"registry", "persistence"} and event.action in {"create", "modify", "set", "enabled"}:
-            if kind := persistence_kind(event.target or ""):
+            if kind := persistence_kind(event.target or "", _registry_value_name(event)):
                 findings.append(finding(SPECS["REG_PERSISTENCE"], event, evidence={"classification": kind, "detail": event.detail}))
         elif event.category == "service" and event.action == "create":
             findings.append(finding(SPECS["SERVICE_CREATED"], event, evidence={"detail": event.detail, "image_path": event.target}))
@@ -197,5 +252,4 @@ def evaluate_rules(events: list[NormalizedEvent]) -> list[Finding]:
             event = queries[-1]
             findings.append(finding(SPECS["REPEATED_DNS"], event, evidence={"query_count": len(queries), "unique_domains": len({row.domain for row in queries if row.domain})}, event_ids=[row.id for row in queries[-20:]]))
 
-    unique = {item.id: item for item in findings}
-    return sorted(unique.values(), key=lambda item: (-item.score, item.timestamp, item.id))
+    return collapse_findings(findings)

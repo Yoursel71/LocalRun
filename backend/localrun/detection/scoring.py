@@ -49,8 +49,13 @@ def score_processes(events: list[NormalizedEvent], findings: list[Finding]) -> l
 
 def score_verdict(findings: list[Finding], chains: list[BehaviorChain], process_risks: list[ProcessRisk], *, persistence_count: int, network_indicators: int, ioc_count: int) -> Verdict:
     meaningful = sorted((item for item in findings if item.score >= 10), key=lambda item: -item.score)
+    strongest_by_rule: dict[str, Finding] = {}
+    for item in meaningful:
+        if item.rule_id not in strongest_by_rule or item.score > strongest_by_rule[item.rule_id].score:
+            strongest_by_rule[item.rule_id] = item
+    contributors = sorted(strongest_by_rule.values(), key=lambda item: -item.score)
     weights = (1.0, 0.55, 0.35, 0.2, 0.1, 0.05)
-    finding_score = min(100, round(sum(item.score * weights[index] for index, item in enumerate(meaningful[:len(weights)]))))
+    finding_score = min(100, round(sum(item.score * weights[index] for index, item in enumerate(contributors[:len(weights)]))))
     chain_score = max((chain.score for chain in chains), default=0)
     score = max(finding_score, chain_score)
     if score < 20: level, severity = "Clean / Low activity", "info"

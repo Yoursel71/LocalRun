@@ -5,7 +5,7 @@ from datetime import datetime
 
 from ..models import NormalizedEvent
 from .models import BehaviorChain, Finding
-from .rules import RuleSpec, finding, stable_id
+from .rules import RuleSpec, collapse_findings, finding, stable_id
 from .scoring import severity_for_score
 
 CORRELATION_SPECS = {
@@ -78,7 +78,7 @@ def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding]) -> 
                 correlated.append(finding(CORRELATION_SPECS["DNS_NETWORK_CORRELATION"], network, target=network.domain or network.dst_ip, evidence={"domain": query.domain, "remote_ip": network.dst_ip}, event_ids=[query.id, network.id]))
                 break
 
-    all_findings = sorted({item.id: item for item in atomic_findings + correlated}.values(), key=lambda item: (-item.score, item.timestamp, item.id))
+    all_findings = collapse_findings(atomic_findings + correlated)
     chains = build_chains(events, all_findings)
     return all_findings, chains
 
@@ -90,16 +90,25 @@ def build_chains(events: list[NormalizedEvent], findings: list[Finding]) -> list
     processes = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     chains: list[BehaviorChain] = []
     for pid, items in by_pid.items():
-        categories = {item.category for item in items if item.severity != "info"}
         meaningful = [item for item in items if item.score >= 10]
+        strongest_by_rule: dict[str, Finding] = {}
+        for item in meaningful:
+            if item.rule_id not in strongest_by_rule or item.score > strongest_by_rule[item.rule_id].score:
+                strongest_by_rule[item.rule_id] = item
+        meaningful = list(strongest_by_rule.values())
+        categories = {item.category for item in meaningful}
         if len(meaningful) < 2 or len(categories) < 2:
             continue
+        weak_context = {"PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "UNCOMMON_DEST_PORT", "REPEATED_DNS"}
+        strong_rules = {item.rule_id for item in meaningful if item.rule_id not in weak_context}
+        if len(strong_rules) < 2:
+            continue
         scores = sorted((item.score for item in meaningful), reverse=True)
-        score = min(100, round(15 + scores[0] + sum(scores[1:4]) * 0.45 + len(categories) * 5))
+        score = min(100, round(10 + scores[0] + sum(scores[1:4]) * 0.35 + (len(categories) - 1) * 5))
         rule_ids = {item.rule_id for item in meaningful}
         if {"FILE_DROP_EXECUTED", "DROPPED_EXEC_NETWORK"} <= rule_ids:
             title = "Dropped executable launched and established network access"
-        elif "REG_PERSISTENCE" in rule_ids and any(item.category == "network" for item in meaningful):
+        elif "REG_PERSISTENCE" in rule_ids and any(item.category == "network" and item.score >= 30 for item in meaningful):
             title = "Process established persistence and network access"
         elif any(rule.startswith("OFFICE_") or rule.startswith("BROWSER_") for rule in rule_ids):
             title = "Suspicious parent-child execution chain with follow-on activity"

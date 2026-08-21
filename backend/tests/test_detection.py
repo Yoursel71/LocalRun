@@ -114,6 +114,40 @@ def test_duplicate_registry_noise_is_deduplicated_for_detection():
     assert sum(item.rule_id == "REG_PERSISTENCE" for item in result.findings) == 1
 
 
+def test_registry_persistence_matching_ignores_service_configuration_noise():
+    rows = [
+        event(0, "process", "create", pid=700, name="svchost.exe", path=r"C:\Windows\System32\svchost.exe"),
+        event(1, "registry", "modify", pid=700, name="svchost.exe", target=r"System\CurrentControlSet\Services\Tcpip\Parameters", detail='{"value_name":"DhcpNameServer"}'),
+        event(2, "registry", "modify", pid=700, name="svchost.exe", target=r"System\CurrentControlSet\Services\ExampleSvc", detail='{"value_name":"ImagePath"}'),
+    ]
+    analysis_id = create_analysis("precise-registry-persistence-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    persistence = [item for item in result.findings if item.rule_id == "REG_PERSISTENCE"]
+    assert len(persistence) == 1
+    assert persistence[0].target.endswith("ExampleSvc")
+    assert persistence[0].severity == "medium"
+
+
+def test_repeated_persistence_and_normal_network_do_not_create_critical_chain():
+    rows = [
+        event(0, "process", "create", pid=710, name="chrome.exe", path=r"C:\Program Files\Google\Chrome\chrome.exe"),
+        *[
+            event(1 + index / 100, "registry", "modify", pid=710, name="chrome.exe", target=r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", detail='{"value_name":"ChromeAutoLaunch"}')
+            for index in range(20)
+        ],
+        event(2, "network", "connect", pid=710, name="chrome.exe", dst_ip="142.250.184.14", dst_port=443, protocol="tcp"),
+    ]
+    analysis_id = create_analysis("registry-network-false-positive-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    persistence = [item for item in result.findings if item.rule_id == "REG_PERSISTENCE"]
+    assert len(persistence) == 1
+    assert persistence[0].evidence["occurrence_count"] > 1
+    assert not result.chains
+    assert result.verdict.score < 40
+
+
 def test_detection_cache_updates_when_live_events_arrive():
     analysis_id = create_analysis("live-update-fixture", benign_events())
     with SessionLocal() as db:
