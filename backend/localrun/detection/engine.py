@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..models import Analysis, NormalizedEvent
 from ..yara import get_yara_engine
-from .baseline import build_process_trust, is_browser, is_user_writable, suppress_background_findings
+from .baseline import BOOT_CHAIN, build_process_trust, is_browser, is_user_writable, suppress_background_findings
 from .correlations import build_chains, correlate
 from .models import BehaviorChain, Finding, ProcessRisk, Verdict
 from .profiles import ProcessProfile, build_process_profiles
@@ -160,6 +160,10 @@ def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust
         candidates = []
         for event in starts.values():
             context = trust.get(event.process_pid)
+            name = (event.process_name or "").lower()
+            # The OS boot chain is never the analyzed sample, even if a rule fired on it.
+            if name in BOOT_CHAIN or (context and "os_baseline_process" in context.trusted_context):
+                continue
             score = (25 if is_user_writable(event.process_path) else 0) + (20 if context and context.signed is False else 0)
             score += (15 if context and context.suspicious_context else 0)
             if score: candidates.append((score, -event.timestamp.timestamp(), event.process_pid))

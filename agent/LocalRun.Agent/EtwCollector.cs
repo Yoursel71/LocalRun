@@ -132,14 +132,26 @@ internal sealed class EtwCollector : IDisposable
     {
         var path = Text(data, "ImageFileName", "FileName");
         var pid = ValidPid(data.ProcessID);
+        // ETW often reports only the image file name. Resolve the real location while
+        // the process is alive so path-based trust and masquerade checks have evidence.
+        var resolvedPath = false;
+        if (pid is not null && ProcessPathResolver.NeedsResolution(path))
+        {
+            if (ProcessPathResolver.Resolve(pid.Value) is { Length: > 0 } full)
+            {
+                path = full;
+                resolvedPath = true;
+            }
+        }
         var name = Path.GetFileName(path) is { Length: > 0 } fileName ? fileName : data.ProcessName;
         Publish(new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "process", Action = action,
             ProcessId = pid, ParentProcessId = Integer(data, "ParentID", "ParentProcessID"),
             ProcessName = name, CommandLine = Text(data, "CommandLine"), Path = path,
-            Metadata = new() { ["etw_event"] = data.EventName }
+            Metadata = new() { ["etw_event"] = data.EventName, ["path_resolved"] = resolvedPath }
         });
+        if (action == "terminate" && pid is not null) ProcessPathResolver.Forget(pid.Value);
         if (action == "create" && pid is not null && !string.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path))
             _ = EnrichProcessAsync(path, pid.Value, name);
     }

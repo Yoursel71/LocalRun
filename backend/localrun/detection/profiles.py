@@ -574,11 +574,13 @@ def _classify(profiles: list[ProcessProfile], trust: dict[int, ProcessTrust]) ->
 
     for profile in profiles:
         counters = profile.counters
+        context = trust.get(profile.pid)
+        os_baseline = bool(context and "os_baseline_process" in context.trusted_context)
         reasons: list[str] = []
         if profile.is_root: reasons.append("sample root")
         elif profile.sample_tree: reasons.append("sample descendant")
         if profile.verdict in {"suspicious", "malicious"}: reasons.append(f"{profile.verdict} score {profile.score}")
-        if profile.pid in linked: reasons.append("linked to suspicious process")
+        if profile.pid in linked and not os_baseline: reasons.append("linked to suspicious process")
         if profile.finding_count: reasons.append(f"{profile.finding_count} finding(s)")
         if profile.interpreter or counters.get("command_interpreter_events"): reasons.append("command/script execution")
         if counters.get("files_created") or counters.get("files_modified") or counters.get("files_deleted") or counters.get("files_executed"):
@@ -595,22 +597,29 @@ def _classify(profiles: list[ProcessProfile], trust: dict[int, ProcessTrust]) ->
         profile.relevance_reasons = reasons
         profile.relevant = bool(reasons)
 
-        strong = profile.is_root or profile.sample_tree or profile.pid in suspicious_pids or profile.pid in linked
         behavioral = bool(
             counters.get("persistence_events") or counters.get("files_executed")
             or counters.get("services_created") or counters.get("scheduled_tasks_created")
             or counters.get("yara_hits") or profile.finding_count or profile.tags
         )
+        # Proximity to a suspicious process promotes a normal process, but an ordinary
+        # OS baseline process must not be dragged in: otherwise one bad child paints
+        # the whole boot chain and the tree fills with svchost noise.
+        strong = (
+            profile.is_root or profile.sample_tree or profile.pid in suspicious_pids
+            or (profile.pid in linked and not os_baseline)
+        )
         trusted_noise = (
             profile.trust_score >= 75
-            and not (trust.get(profile.pid).suspicious_context if trust.get(profile.pid) else ())
+            and not (context.suspicious_context if context else ())
             and not strong and not behavioral
             and profile.score < 20
         )
         # Contextual trust also applies to unenriched protected-path Windows binaries
-        # with no behavioral signal, so imported analyses benefit too.
+        # and to recognized OS baseline processes, so imported and path-less captures
+        # collapse the same background noise.
         if not trusted_noise and not strong and not behavioral and profile.score < 20 and not profile.interpreter:
-            trusted_noise = is_protected_windows_path(profile.image_path)
+            trusted_noise = os_baseline or is_protected_windows_path(profile.image_path)
 
         if profile.is_root or profile.sample_tree:
             profile.display_class = "sample"

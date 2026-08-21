@@ -322,6 +322,46 @@ def test_windows_root_binary_is_not_masqueraded():
     assert any(item.rule_id == "SYSTEM_NAME_MASQUERADE" and item.process_pid == 985 for item in result.findings)
 
 
+def test_pathless_os_boot_chain_is_not_flagged_as_masquerade():
+    """ETW that reports only image file names must not turn the whole OS into findings."""
+    rows = [
+        event(0, "process", "create", pid=512, ppid=4, name="smss.exe", path="smss.exe"),
+        event(1, "process", "create", pid=700, ppid=512, name="wininit.exe", path="wininit.exe"),
+        event(2, "process", "create", pid=844, ppid=700, name="services.exe", path="services.exe"),
+        event(3, "process", "create", pid=868, ppid=700, name="lsass.exe", path="lsass.exe"),
+        *[
+            event(4 + index / 10, "process", "create", pid=1000 + index, ppid=844, name="svchost.exe", path="svchost.exe")
+            for index in range(20)
+        ],
+    ]
+    analysis_id = create_analysis("pathless-os-baseline-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert not any(item.rule_id == "SYSTEM_NAME_MASQUERADE" for item in result.findings)
+    assert not any(item.score >= 40 for item in result.process_risks)
+    assert result.verdict.score < 20
+    # The boot chain must never be inferred as the analyzed sample.
+    assert result.root_process is None
+    # Ordinary OS processes collapse into the trusted tier instead of filling the tree.
+    assert all(profile.display_class in {"trusted", "background"} for profile in result.process_profiles)
+
+
+def test_pathless_masquerade_still_caught_when_location_is_known():
+    """A real dropped svchost.exe with a directory is still high signal."""
+    rows = [
+        event(0, "process", "create", pid=844, ppid=700, name="services.exe", path="services.exe"),
+        event(1, "process", "create", pid=1000, ppid=844, name="svchost.exe", path="svchost.exe"),
+        event(2, "process", "create", pid=1010, ppid=980, name="svchost.exe", path=r"C:\Users\admin\AppData\Roaming\svchost.exe", detail='{"signed":false,"signature_valid":"false"}'),
+    ]
+    analysis_id = create_analysis("pathless-vs-real-masquerade-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    flagged = [item for item in result.findings if item.rule_id == "SYSTEM_NAME_MASQUERADE"]
+    assert len(flagged) == 1
+    assert flagged[0].process_pid == 1010
+    assert next(item for item in result.process_risks if item.process_pid == 1000).score < 20
+
+
 def test_cross_pid_sample_chain_and_root_selection():
     analysis_id = create_analysis("cross-pid-root-fixture", suspicious_events())
     with TestClient(app) as client:

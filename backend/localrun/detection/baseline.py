@@ -88,6 +88,45 @@ def is_expected_system_path(name: str | None, path: str | None) -> bool:
     return False
 
 
+def has_directory(path: str | None) -> bool:
+    """True when telemetry recorded a directory rather than only an image file name.
+
+    Kernel ETW on several Windows builds reports just the file name. A missing
+    directory is absent evidence, never evidence of an unexpected location.
+    """
+    return "\\" in (path or "").replace("/", "\\").strip()
+
+
+# Boot/OS processes and the parents Windows actually starts them from. Used only to
+# recognize an ordinary OS baseline when the image directory was not recorded.
+OS_BASELINE_PARENTS: dict[str, set[str]] = {
+    "smss.exe": set(), "csrss.exe": set(), "wininit.exe": set(), "winlogon.exe": set(),
+    "services.exe": {"wininit.exe"}, "lsass.exe": {"wininit.exe"},
+    "svchost.exe": {"services.exe"}, "fontdrvhost.exe": {"wininit.exe", "winlogon.exe"},
+    "dllhost.exe": {"svchost.exe", "services.exe"}, "runtimebroker.exe": {"svchost.exe"},
+    "taskhostw.exe": {"svchost.exe"}, "sihost.exe": {"svchost.exe"},
+    "ctfmon.exe": {"svchost.exe"}, "wmiprvse.exe": {"svchost.exe"},
+    "searchindexer.exe": {"services.exe"}, "spoolsv.exe": {"services.exe"},
+    "searchapp.exe": {"svchost.exe"}, "explorer.exe": {"userinit.exe", "winlogon.exe"},
+    "dwm.exe": {"winlogon.exe"}, "msmpeng.exe": {"services.exe"},
+    "securityhealthservice.exe": {"services.exe"}, "nissrv.exe": {"services.exe"},
+    "audiodg.exe": {"svchost.exe"}, "textinputhost.exe": {"svchost.exe"},
+    "applicationframehost.exe": {"svchost.exe"}, "startmenuexperiencehost.exe": {"svchost.exe"},
+    "shellexperiencehost.exe": {"svchost.exe"}, "usoclient.exe": {"svchost.exe"},
+    "wudfhost.exe": {"services.exe"}, "trustedinstaller.exe": {"services.exe"},
+    "tiworker.exe": {"svchost.exe"}, "memory compression": {"system"},
+}
+BOOT_CHAIN = {"system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe"}
+
+
+def is_os_baseline(name: str | None, parent_name: str | None) -> bool:
+    """Known OS process started by the parent Windows normally uses."""
+    allowed = OS_BASELINE_PARENTS.get((name or "").lower())
+    if allowed is None:
+        return False
+    return True if not allowed else (parent_name or "").lower() in allowed
+
+
 def is_windows_apps_path(path: str | None) -> bool:
     return "\\program files\\windowsapps\\" in (path or "").replace("/", "\\").lower()
 
@@ -134,8 +173,21 @@ def build_process_trust(events: list[NormalizedEvent]) -> dict[int, ProcessTrust
         elif signed is False: suspicious.append("unsigned_executable"); score -= 12
         if microsoft: trusted.append("microsoft_publisher"); score += 12
         if name in SYSTEM_NAMES:
-            if is_expected_system_path(name, path): trusted.append("known_system_binary_path"); score += 8
-            else: suspicious.append("system_looking_filename_outside_windows"); score -= 40
+            if is_expected_system_path(name, path):
+                trusted.append("known_system_binary_path"); score += 8
+            elif not has_directory(path):
+                # Only an image file name was captured. Unverified location is not a
+                # masquerade; an OS process under its expected parent is the norm here.
+                if signed is not False and is_os_baseline(name, parent_name):
+                    trusted.append("os_baseline_process"); score += 25
+                else:
+                    trusted.append("system_binary_path_unknown")
+            else:
+                suspicious.append("system_looking_filename_outside_windows"); score -= 40
+        # Recognized OS components whose directory was not captured are baseline too,
+        # even when they are not in the masquerade-sensitive SYSTEM_NAMES list.
+        if "os_baseline_process" not in trusted and not has_directory(path) and signed is not False and is_os_baseline(name, parent_name):
+            trusted.append("os_baseline_process"); score += 25
         expected = EXPECTED_PARENTS.get(name)
         if expected and parent_name:
             if parent_name in expected: trusted.append("expected_parent"); score += 8
@@ -161,7 +213,7 @@ def suppress_background_findings(
     starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     visible: list[Finding] = []
     suppressed: list[Finding] = []
-    weak_network = {"FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "REPEATED_DNS"}
+    weak_network = {"FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "REPEATED_DNS", "UNCOMMON_DEST_PORT"}
     baseline_rules = weak_network | {"SERVICE_INTERACTIVE_CHILD", "FILE_TEMP_RUNTIME_DLL"}
     for item in findings:
         context = trust.get(item.process_pid or -1)
@@ -171,6 +223,8 @@ def suppress_background_findings(
             reason = "First-seen destinations are retained as IOC context, not treated as suspicious evidence."
         elif item.rule_id == "FILE_TEMP_RUNTIME_DLL":
             reason = "Common runtime DLL extraction is background activity until execution, load, or another suspicious behavior is correlated."
+        elif item.rule_id == "UNCOMMON_DEST_PORT" and item.process_pid not in sample_pids and not (context and context.suspicious_context):
+            reason = "A non-standard destination port from a process with no other suspicious context is ordinary background traffic."
         elif item.rule_id in weak_network and is_browser(item.process_name):
             reason = "Ordinary browser DNS/network activity has no suspicious child, persistence, or dropped-executable correlation."
         elif item.rule_id == "SERVICE_INTERACTIVE_CHILD" and process and is_benign_sc_start(process.target) and context and context.score >= 70 and context.signed is True:
