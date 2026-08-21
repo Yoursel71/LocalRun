@@ -169,6 +169,21 @@ def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust
             if score: candidates.append((score, -event.timestamp.timestamp(), event.process_pid))
         if candidates: root_pid = max(candidates)[2]; inferred = True
     if root_pid is None: return None, set()
+    if inferred:
+        # ANY.RUN-style root: climb from the strongest candidate to the top of its
+        # chain so a winword -> powershell -> payload family is captured whole.
+        # Launchers (boot chain, explorer, browsers, OS baseline) end the climb.
+        climbed: set[int] = set()
+        while True:
+            parent = starts.get(starts[root_pid].process_ppid or -1)
+            if parent is None or parent.process_pid in climbed: break
+            parent_name = (parent.process_name or "").lower()
+            parent_context = trust.get(parent.process_pid)
+            if parent_name in BOOT_CHAIN or parent_name in {"explorer.exe", "userinit.exe"} or is_browser(parent_name):
+                break
+            if parent_context and "os_baseline_process" in parent_context.trusted_context:
+                break
+            climbed.add(parent.process_pid); root_pid = parent.process_pid
     children: dict[int, list[int]] = {}
     for event in starts.values():
         if event.process_ppid: children.setdefault(event.process_ppid, []).append(event.process_pid)

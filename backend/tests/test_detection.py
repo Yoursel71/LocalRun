@@ -275,6 +275,32 @@ def test_browser_dns_https_activity_stays_background():
     assert result.suppressed_findings
 
 
+def test_idle_os_background_traffic_produces_zero_findings():
+    digest = "b" * 64
+    rows = [
+        event(0, "process", "create", pid=840, ppid=4, name="services.exe", target="services.exe"),
+        event(1, "process", "create", pid=841, ppid=840, name="svchost.exe", target="svchost.exe -k netsvcs -p"),
+        event(2, "file", "create", pid=841, name="svchost.exe", target=r"C:\Windows\SoftwareDistribution\Download\install.exe", sha256=digest),
+        event(3, "dns", "query", pid=841, name="svchost.exe", domain="update.microsoft.invalid", target="update.microsoft.invalid", protocol="dns"),
+        event(5, "network", "connect", pid=841, name="svchost.exe", domain="update.microsoft.invalid", dst_ip="203.0.113.80", dst_port=443, protocol="tcp"),
+    ]
+    analysis_id = create_analysis("idle-os-background-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert not result.findings
+    assert result.verdict.score == 0
+    suppressed_rules = {item.rule_id for item in result.suppressed_findings}
+    assert "NEW_EXEC_HASH" in suppressed_rules
+    hash_item = next(item for item in result.suppressed_findings if item.rule_id == "NEW_EXEC_HASH")
+    assert hash_item.evidence["sha256"] == digest
+
+
+def test_sample_tree_exec_hash_is_still_a_visible_finding():
+    with SessionLocal() as db:
+        result = analyze(db, create_analysis("sample-exec-hash-fixture", suspicious_events()))
+    assert any(item.rule_id == "NEW_EXEC_HASH" for item in result.findings)
+
+
 def test_runtime_dll_extraction_does_not_create_medium_verdict():
     rows = [
         event(0, "process", "create", pid=830, name="installer.exe", path=r"C:\Program Files\Vendor\installer.exe"),

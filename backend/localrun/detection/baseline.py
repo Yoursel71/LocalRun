@@ -225,6 +225,10 @@ def suppress_background_findings(
             reason = "Common runtime DLL extraction is background activity until execution, load, or another suspicious behavior is correlated."
         elif item.rule_id == "UNCOMMON_DEST_PORT" and item.process_pid not in sample_pids and not (context and context.suspicious_context):
             reason = "A non-standard destination port from a process with no other suspicious context is ordinary background traffic."
+        elif item.rule_id == "NEW_EXEC_HASH" and item.process_pid not in sample_pids and not (context and context.suspicious_context):
+            reason = "Executable hashes from processes outside the sample tree are retained as IOC context, not detections."
+        elif item.rule_id in {"DNS_NETWORK_CORRELATION", "REPEATED_DNS"} and item.process_pid not in sample_pids and not (context and context.suspicious_context):
+            reason = "DNS followed by a connection is how all networking starts; outside the sample tree it needs corroborating context."
         elif item.rule_id in weak_network and is_browser(item.process_name):
             reason = "Ordinary browser DNS/network activity has no suspicious child, persistence, or dropped-executable correlation."
         elif item.rule_id == "SERVICE_INTERACTIVE_CHILD" and process and is_benign_sc_start(process.target) and context and context.score >= 70 and context.signed is True:

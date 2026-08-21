@@ -96,7 +96,7 @@ def finding(spec: RuleSpec, event: NormalizedEvent, *, target: str | None = None
 
 
 def _path(event: NormalizedEvent) -> str:
-    return (event.process_path if event.category == "process" else event.target or "").lower()
+    return ((event.process_path if event.category == "process" else event.target) or "").lower()
 
 
 def _command(event: NormalizedEvent) -> str:
