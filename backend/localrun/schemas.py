@@ -56,6 +56,13 @@ class LabContextImport(BaseModel):
     sysmon_running: bool | None = None
     collector_versions: dict[str, str] = Field(default_factory=dict)
     captured_at: datetime | None = None
+    network_isolated: bool | None = None
+    internet_access: bool | None = None
+    default_gateway_present: bool | None = None
+    dns_present: bool | None = None
+    checkpoint_age: str | None = None
+    shared_resources_enabled: bool | None = None
+    agent_version: str | None = None
 
     model_config = ConfigDict(populate_by_name=True)
 

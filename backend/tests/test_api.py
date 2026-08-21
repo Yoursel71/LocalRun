@@ -65,5 +65,6 @@ def test_native_agent_session_ingest_and_deduplicate():
         processes = client.get(f"/api/analyses/{analysis_id}/processes").json()
         assert processes[0]["pid"] == 4242
         assert processes[0]["command_line"] == "example.exe --benign-test"
+        assert client.get(f"/api/analyses/{analysis_id}/lab-context").json()["safety"]["agent_version"] == "0.1.0"
         stopped = client.post(f"/api/agent/sessions/{session_id}/stop", json={"stopped_at": now})
         assert stopped.json()["status"] == "stopped"

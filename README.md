@@ -40,6 +40,37 @@ Procmon, Autoruns, Regshot, Sysmon, FakeNet-NG, Wireshark, and tshark are not re
 
 Every native event includes an event ID, session ID, UTC timestamp, category, action, relevant process and target fields, and structured metadata.
 
+## Behavioral detection and scoring
+
+LocalRun derives explainable findings from normalized telemetry in `backend/localrun/detection`. The engine currently covers contextual process execution, PowerShell and LOLBin command patterns, suspicious parent-child relationships, file drops, persistence-sensitive registry locations, services, scheduled tasks, DNS, and outbound connections.
+
+Detection is deterministic and cached by analysis event count. Repetitive ETW KCB/open/query observations and identical events inside 50 ms windows are suppressed only in detection views; raw events are never deleted.
+
+Correlations connect related file, process, registry, DNS, and network observations using PID, PPID, path, and bounded time windows. Examples include dropped-file execution, DNS followed by a connection, and a newly dropped executable making an outbound connection.
+
+Process risk scores use capped, diminishing weights rather than unlimited point addition. The overall verdict uses top findings and correlated behavior chains:
+
+| Score | Verdict |
+| --- | --- |
+| 0–19 | Clean / Low activity |
+| 20–39 | Noteworthy |
+| 40–59 | Suspicious |
+| 60–79 | High risk |
+| 80–100 | Malicious-like behavior |
+
+A finding or score is an investigation aid, not automatic proof of malware. Every result retains rule IDs, reasons, timestamps, targets, related raw event IDs, and evidence.
+
+Triage API endpoints are available under each analysis:
+
+- `GET /api/analyses/{id}/findings` — filter by severity, category, process, or search text.
+- `GET /api/analyses/{id}/findings/{finding_id}` — retrieve a finding with its evidence.
+- `GET /api/analyses/{id}/verdict` — retrieve the explainable overall score and summary counts.
+- `GET /api/analyses/{id}/chains` — retrieve correlated behavior chains.
+- `GET /api/analyses/{id}/process-risk` — retrieve per-process scores and reasons.
+- `GET /api/analyses/{id}/iocs` — filter derived indicators by type, risk, or search text.
+
+Existing analysis, event, import, and native-agent ingest endpoints remain backward compatible.
+
 ## Requirements
 
 Host/backend:
@@ -124,12 +155,15 @@ Run `LocalRun.Agent.exe --help` for all agent options. `LOCALRUN_ENDPOINT` and `
 
 The dashboard provides:
 
-- Live event timeline
-- Hierarchical process tree
+- Explainable overview score and top contributing findings
+- Suspicious-behavior triage and correlated behavior chains
+- Unified raw-event and detection timeline
+- Expandable, risk-aware process tree with PID filtering
 - Process, file, registry, service, scheduled-task, persistence, network, and DNS filters
-- Destination IP, port, domain, and file-hash IOC summaries
+- Important/persistence registry separation without removing raw activity
+- Dedicated IOC pivots for hashes, domains, IPs, ports, executable paths, and registry keys
 - Event detail inspection and CSV export
-- Optional evidence import and lab-context metadata
+- Lab Safety warnings and optional evidence/lab-context import
 
 Live captures poll for new events every two seconds. Imported analyses and completed captures remain available from SQLite.
 
@@ -146,6 +180,53 @@ PCAP import alone requires Wireshark `tshark` on `PATH`, or `TSHARK_PATH`. These
 
 `samples/lab-context-benign.json` can be imported from the Lab posture card. It is analyst-provided metadata; LocalRun does not probe guests or implement VM-evasion behavior.
 
+## Recommended Hyper-V lab isolation
+
+Use a dedicated VM and an Internal virtual switch named `LocalRun-Lab`:
+
+```text
+Host vEthernet (LocalRun-Lab): 10.10.10.1/24
+Analysis guest:                 10.10.10.2/24
+Default gateway:                none
+DNS server:                     none
+NAT / Internet access:          none
+Allowed flow:                   10.10.10.2 → 10.10.10.1 TCP 8000 only
+```
+
+Example host setup from an elevated PowerShell:
+
+```powershell
+New-VMSwitch -Name "LocalRun-Lab" -SwitchType Internal
+New-NetIPAddress -InterfaceAlias "vEthernet (LocalRun-Lab)" -IPAddress 10.10.10.1 -PrefixLength 24
+New-NetFirewallRule -DisplayName "LocalRun agent ingest" -Direction Inbound -Action Allow `
+  -Protocol TCP -LocalPort 8000 -LocalAddress 10.10.10.1 -RemoteAddress 10.10.10.2
+```
+
+Configure the guest address manually as `10.10.10.2/24` with no gateway and no DNS server. Do not enable Internet Connection Sharing, NAT, or routing on this switch. Keep the host firewall enabled and block the guest from LAN addresses and unrelated host services.
+
+Also recommended:
+
+- Disable shared folders, host-drive redirection, clipboard sharing, drag/drop, and unnecessary USB passthrough.
+- Never mount personal host folders in the guest.
+- Use a dedicated analysis VM with no personal credentials or data.
+- Create a clean checkpoint before each test and record its name in Lab Safety metadata.
+- Stop capture, preserve required evidence, and revert the checkpoint after analysis.
+
+Lab Safety metadata can record isolation, Internet access, gateway/DNS presence, checkpoint age, shared resources, and agent version. Warnings are prominent but do not block telemetry capture.
+
+## Security and privacy model
+
+- The guest agent observes only; it does not launch samples.
+- LocalRun never disables Defender, antivirus, AMSI, UAC, or the firewall.
+- LocalRun does not implement security bypasses, VM-evasion, persistence injection, sandbox escape, or host execution.
+- Telemetry and derived findings stay in the configured local SQLite database and guest spool unless the analyst exports them.
+- Command lines, paths, domains, IP addresses, and registry keys may contain sensitive lab data; protect the database and exports accordingly.
+- Configure `LOCALRUN_AGENT_TOKEN` and expose port 8000 only to the isolated guest address.
+
+## False positives
+
+Administrative scripts, software installers, enterprise management tools, and legitimate updaters can trigger individual rules. Review parent process, command line, path, timestamp, related event IDs, and behavior chains before drawing a conclusion. Public DNS use, HTTPS on port 443, or PowerShell by itself is not classified as malicious.
+
 ## Development checks
 
 ```powershell
@@ -157,6 +238,9 @@ npm run build
 
 cd ..\agent\LocalRun.Agent
 dotnet build -c Release
+
+cd ..\LocalRun.Agent.Tests
+dotnet test -c Release
 ```
 
 ## Current limitations
@@ -167,6 +251,8 @@ dotnet build -c Release
 - Service deletion and scheduled-task events depend on the relevant Windows logs being emitted and enabled.
 - Network telemetry records connection metadata, not packet contents.
 - A restarted agent creates a new session; it does not yet automatically resume an older spool.
+- Detection is recalculated when live event count changes; very large continuously active captures may benefit from persisted incremental findings in a future release.
+- Rules are intentionally compact and explainable; they are not a replacement for an antivirus engine or analyst review.
 
 ## Dependencies and licenses
 

@@ -4,7 +4,6 @@ import os
 import json
 import shutil
 import tempfile
-from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +17,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .db import SessionLocal, init_db
+from .detection import analyze
 from .ingest import parse_autoruns_csv, parse_fakenet_log, parse_pcap, parse_procmon_csv, parse_regshot_diff, parse_sysmon_evtx
 from .models import AgentSession, Analysis, LabContext, NormalizedEvent
 from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport
@@ -45,7 +45,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="LocalRun API", version="0.3.0", description="Local telemetry analysis platform; never executes samples.", lifespan=lifespan)
+app = FastAPI(title="LocalRun API", version="0.4.0", description="Local telemetry and behavioral-analysis platform; never executes samples.", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -194,12 +194,15 @@ def events(
     db: Db,
     category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry"] | None = None,
     search: str | None = None,
+    process_pid: int | None = Query(default=None, ge=1),
     limit: int = Query(1000, ge=1, le=5000),
 ):
     _analysis_or_404(db, analysis_id)
     query = select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id)
     if category:
         query = query.where(NormalizedEvent.category == category)
+    if process_pid:
+        query = query.where(NormalizedEvent.process_pid == process_pid)
     if search:
         needle = f"%{search}%"
         query = query.where(or_(
@@ -214,23 +217,92 @@ def events(
 @app.get("/api/analyses/{analysis_id}/summary")
 def summary(analysis_id: int, db: Db):
     _analysis_or_404(db, analysis_id)
-    rows = db.scalars(select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id)).all()
-    categories = Counter(row.category for row in rows)
-    domains = sorted({row.domain for row in rows if row.domain})
-    ips = sorted({ip for row in rows for ip in (row.src_ip, row.dst_ip) if ip})
-    ports = sorted({row.dst_port for row in rows if row.dst_port})
-    hashes = sorted({digest for row in rows for digest in (row.md5, row.sha1, row.sha256) if digest})
-    sources = Counter(row.source for row in rows)
-    timestamps = [row.timestamp for row in rows]
+    condition = NormalizedEvent.analysis_id == analysis_id
+    total, first_event, last_event = db.execute(select(
+        func.count(NormalizedEvent.id), func.min(NormalizedEvent.timestamp), func.max(NormalizedEvent.timestamp),
+    ).where(condition)).one()
+    categories = dict(db.execute(select(NormalizedEvent.category, func.count(NormalizedEvent.id)).where(condition).group_by(NormalizedEvent.category)).all())
+    sources = dict(db.execute(select(NormalizedEvent.source, func.count(NormalizedEvent.id)).where(condition).group_by(NormalizedEvent.source)).all())
+    domains = sorted(db.scalars(select(NormalizedEvent.domain).where(condition, NormalizedEvent.domain.is_not(None)).distinct()).all())
+    src_ips = set(db.scalars(select(NormalizedEvent.src_ip).where(condition, NormalizedEvent.src_ip.is_not(None)).distinct()).all())
+    dst_ips = set(db.scalars(select(NormalizedEvent.dst_ip).where(condition, NormalizedEvent.dst_ip.is_not(None)).distinct()).all())
+    ports = sorted(db.scalars(select(NormalizedEvent.dst_port).where(condition, NormalizedEvent.dst_port.is_not(None)).distinct()).all())
+    hashes = sorted({digest for column in (NormalizedEvent.md5, NormalizedEvent.sha1, NormalizedEvent.sha256) for digest in db.scalars(select(column).where(condition, column.is_not(None)).distinct()).all()})
+    files_changed = db.scalar(select(func.count(NormalizedEvent.id)).where(condition, NormalizedEvent.category == "file", NormalizedEvent.action.in_(["create", "modify", "write", "rename", "delete"]))) or 0
+    processes_count = db.scalar(select(func.count(func.distinct(NormalizedEvent.process_pid))).where(condition, NormalizedEvent.category == "process", NormalizedEvent.process_pid.is_not(None))) or 0
+    connections = db.scalar(select(func.count(NormalizedEvent.id)).where(condition, NormalizedEvent.category == "network")) or 0
     return {
-        "total_events": len(rows), "categories": categories, "domains": domains, "ips": ips,
-        "ports": ports, "hashes": hashes, "files_changed": sum(1 for r in rows if r.category == "file" and r.action in {"create", "modify", "delete"}),
-        "processes": len({r.process_pid for r in rows if r.category == "process" and r.process_pid}),
-        "connections": sum(1 for r in rows if r.category == "network"),
+        "total_events": total, "categories": categories, "domains": domains, "ips": sorted(src_ips | dst_ips),
+        "ports": ports, "hashes": hashes, "files_changed": files_changed,
+        "processes": processes_count, "connections": connections,
         "sources": sources,
-        "first_event": min(timestamps) if timestamps else None,
-        "last_event": max(timestamps) if timestamps else None,
+        "first_event": first_event, "last_event": last_event,
     }
+
+
+@app.get("/api/analyses/{analysis_id}/findings")
+def findings(
+    analysis_id: int, db: Db, severity: str | None = None, category: str | None = None,
+    process_pid: int | None = Query(default=None, ge=1), search: str | None = None,
+    offset: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=1000),
+):
+    _analysis_or_404(db, analysis_id)
+    result = analyze(db, analysis_id)
+    rows = result.findings
+    if severity:
+        allowed = {value.strip().lower() for value in severity.split(",")}
+        rows = [item for item in rows if item.severity in allowed]
+    if category: rows = [item for item in rows if item.category == category]
+    if process_pid: rows = [item for item in rows if item.process_pid == process_pid]
+    if search:
+        needle = search.lower()
+        rows = [item for item in rows if needle in " ".join(filter(None, (item.title, item.description, item.process_name, item.target))).lower()]
+    return {
+        "total": len(rows), "items": [item.as_dict() for item in rows[offset:offset + limit]],
+        "raw_event_count": result.raw_event_count, "normalized_event_count": result.normalized_event_count,
+    }
+
+
+@app.get("/api/analyses/{analysis_id}/findings/{finding_id}")
+def finding_detail(analysis_id: int, finding_id: str, db: Db):
+    _analysis_or_404(db, analysis_id)
+    item = next((item for item in analyze(db, analysis_id).findings if item.id == finding_id), None)
+    if not item: raise HTTPException(404, "Finding not found")
+    return item.as_dict()
+
+
+@app.get("/api/analyses/{analysis_id}/verdict")
+def verdict(analysis_id: int, db: Db):
+    _analysis_or_404(db, analysis_id)
+    result = analyze(db, analysis_id)
+    return {**result.verdict.as_dict(), "raw_event_count": result.raw_event_count, "normalized_event_count": result.normalized_event_count}
+
+
+@app.get("/api/analyses/{analysis_id}/chains")
+def chains(analysis_id: int, db: Db, minimum_score: int = Query(0, ge=0, le=100)):
+    _analysis_or_404(db, analysis_id)
+    return [item.as_dict() for item in analyze(db, analysis_id).chains if item.score >= minimum_score]
+
+
+@app.get("/api/analyses/{analysis_id}/process-risk")
+def process_risk(analysis_id: int, db: Db, process_pid: int | None = Query(default=None, ge=1)):
+    _analysis_or_404(db, analysis_id)
+    return [item.as_dict() for item in analyze(db, analysis_id).process_risks if process_pid is None or item.process_pid == process_pid]
+
+
+@app.get("/api/analyses/{analysis_id}/iocs")
+def iocs(analysis_id: int, db: Db, type: str | None = None, minimum_risk: str | None = None, search: str | None = None):
+    _analysis_or_404(db, analysis_id)
+    rows = analyze(db, analysis_id).iocs
+    if type: rows = [item for item in rows if item["type"] == type]
+    if minimum_risk:
+        levels = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+        threshold = levels.get(minimum_risk, 0)
+        rows = [item for item in rows if levels[item["risk_level"]] >= threshold]
+    if search:
+        needle = search.lower()
+        rows = [item for item in rows if needle in item["value"].lower()]
+    return rows
 
 
 @app.put("/api/analyses/{analysis_id}/lab-context")
@@ -253,19 +325,28 @@ def put_lab_context(analysis_id: int, context: LabContextImport, db: Db):
 def lab_context(analysis_id: int, db: Db):
     _analysis_or_404(db, analysis_id)
     record = db.scalar(select(LabContext).where(LabContext.analysis_id == analysis_id))
-    event_rows = db.scalars(select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id)).all()
-    coverage = dict(Counter(row.source for row in event_rows))
+    agent_session = db.scalar(select(AgentSession).where(AgentSession.analysis_id == analysis_id))
+    coverage = dict(db.execute(select(NormalizedEvent.source, func.count(NormalizedEvent.id)).where(NormalizedEvent.analysis_id == analysis_id).group_by(NormalizedEvent.source)).all())
     if not record:
         return {
             "present": False, "overall": "unknown", "environment_type": "unknown", "network_mode": "unknown",
             "checks": {"isolation": "unknown", "checkpoint": "unknown", "sysmon": "pass" if coverage.get("sysmon") else "unknown", "tshark": "pass" if shutil.which("tshark") else "unknown"},
+            "safety": {"overall": "unknown", "warnings": ["Isolation state is unknown", "No checkpoint metadata"], "agent_version": agent_session.agent_version if agent_session else None},
             "coverage": coverage,
         }
+    raw = json.loads(record.raw_json or "{}")
     isolation = "pass" if record.network_mode in {"private", "internal"} else "warn" if record.network_mode in {"external", "default_switch"} else "unknown"
     checkpoint = "pass" if record.checkpoint_name else "unknown"
     sysmon = "pass" if record.sysmon_installed and record.sysmon_running else "fail" if record.sysmon_installed is False or record.sysmon_running is False else "unknown"
     known = [isolation, checkpoint, sysmon]
     overall = "review" if any(value in {"warn", "fail"} for value in known) else "ready" if all(value == "pass" for value in known) else "unknown"
+    warnings: list[str] = []
+    if raw.get("internet_access") is True: warnings.append("Internet access detected")
+    if raw.get("default_gateway_present") is True: warnings.append("Default gateway present")
+    if raw.get("network_isolated") is False: warnings.append("Guest network is not isolated")
+    if raw.get("network_isolated") is None: warnings.append("Isolation state is unknown")
+    if not record.checkpoint_name: warnings.append("No checkpoint metadata")
+    if raw.get("shared_resources_enabled") is True: warnings.append("Shared host resources are enabled")
     return {
         "present": True, "overall": overall, "environment_type": record.environment_type,
         "hostname": record.hostname, "os_name": record.os_name, "os_build": record.os_build,
@@ -274,6 +355,13 @@ def lab_context(analysis_id: int, db: Db):
         "sysmon_running": record.sysmon_running, "collector_versions": json.loads(record.collector_versions_json or "{}"),
         "captured_at": record.captured_at,
         "checks": {"isolation": isolation, "checkpoint": checkpoint, "sysmon": sysmon, "tshark": "pass" if shutil.which("tshark") else "unknown"},
+        "safety": {
+            "overall": "warn" if warnings else "ready", "warnings": warnings,
+            "network_isolated": raw.get("network_isolated"), "internet_access": raw.get("internet_access"),
+            "default_gateway_present": raw.get("default_gateway_present"), "dns_present": raw.get("dns_present"),
+            "checkpoint_age": raw.get("checkpoint_age"), "shared_resources_enabled": raw.get("shared_resources_enabled"),
+            "agent_version": raw.get("agent_version") or (agent_session.agent_version if agent_session else None),
+        },
         "coverage": coverage,
     }
 

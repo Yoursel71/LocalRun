@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime
+
+from ..models import NormalizedEvent
+from .models import BehaviorChain, Finding
+from .rules import RuleSpec, finding, stable_id
+from .scoring import severity_for_score
+
+CORRELATION_SPECS = {
+    "FILE_DROP_EXECUTED": RuleSpec("FILE_DROP_EXECUTED", "Newly dropped executable was launched", "An executable was created and then launched from the same path within five minutes.", "high", 38, "process"),
+    "FILE_RENAME_EXECUTED": RuleSpec("FILE_RENAME_EXECUTED", "Renamed executable was launched", "An executable path was observed in a rename event shortly before process creation.", "medium", 26, "file"),
+    "EXECUTABLE_QUICK_DELETE": RuleSpec("EXECUTABLE_QUICK_DELETE", "Executable deleted shortly after launch", "A launched executable was deleted from disk shortly afterward.", "medium", 24, "file"),
+    "PROCESS_QUICK_NETWORK": RuleSpec("PROCESS_QUICK_NETWORK", "Process connected shortly after launch", "A process made a network connection within thirty seconds of starting.", "low", 12, "network"),
+    "DROPPED_EXEC_NETWORK": RuleSpec("DROPPED_EXEC_NETWORK", "Newly dropped executable established network access", "A recently created and launched executable contacted a remote endpoint.", "high", 36, "network"),
+    "DNS_NETWORK_CORRELATION": RuleSpec("DNS_NETWORK_CORRELATION", "DNS query followed by network connection", "A process queried DNS and then connected within sixty seconds.", "low", 10, "network"),
+}
+
+
+def _path(value: str | None) -> str:
+    return (value or "").strip().replace("/", "\\").lower()
+
+
+def _seconds(first: datetime, second: datetime) -> float:
+    return (second - first).total_seconds()
+
+
+def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding]) -> tuple[list[Finding], list[BehaviorChain]]:
+    process_starts = [event for event in events if event.category == "process" and event.action == "create"]
+    file_creates = defaultdict(list)
+    file_renames = defaultdict(list)
+    file_deletes = defaultdict(list)
+    networks = defaultdict(list)
+    dns = defaultdict(list)
+    for event in events:
+        if event.category == "file":
+            target = _path(event.target)
+            if event.action == "create": file_creates[target].append(event)
+            elif event.action == "rename": file_renames[target].append(event)
+            elif event.action == "delete": file_deletes[target].append(event)
+        elif event.category == "network": networks[event.process_pid].append(event)
+        elif event.category == "dns" or event.protocol == "dns" or event.action in {"dns_query", "query"}:
+            dns[event.process_pid].append(event)
+
+    correlated: list[Finding] = []
+    dropped_by_pid: dict[int, Finding] = {}
+    for process in process_starts:
+        image = _path(process.process_path)
+        creates = [event for event in file_creates.get(image, []) if 0 <= _seconds(event.timestamp, process.timestamp) <= 300]
+        if creates:
+            source = creates[-1]
+            item = finding(CORRELATION_SPECS["FILE_DROP_EXECUTED"], process, target=process.process_path, evidence={"created_at": source.timestamp, "executed_at": process.timestamp, "sha256": source.sha256}, event_ids=[source.id, process.id])
+            correlated.append(item)
+            if process.process_pid: dropped_by_pid[process.process_pid] = item
+        renames = [event for event in file_renames.get(image, []) if 0 <= _seconds(event.timestamp, process.timestamp) <= 120]
+        if renames:
+            source = renames[-1]
+            correlated.append(finding(CORRELATION_SPECS["FILE_RENAME_EXECUTED"], process, target=process.process_path, evidence={"renamed_at": source.timestamp}, event_ids=[source.id, process.id]))
+        deletes = [event for event in file_deletes.get(image, []) if 0 <= _seconds(process.timestamp, event.timestamp) <= 120]
+        if deletes:
+            deleted = deletes[0]
+            correlated.append(finding(CORRELATION_SPECS["EXECUTABLE_QUICK_DELETE"], deleted, target=process.process_path, evidence={"executed_at": process.timestamp, "deleted_at": deleted.timestamp}, event_ids=[process.id, deleted.id]))
+
+        for network in networks.get(process.process_pid, []):
+            elapsed = _seconds(process.timestamp, network.timestamp)
+            if 0 <= elapsed <= 30:
+                correlated.append(finding(CORRELATION_SPECS["PROCESS_QUICK_NETWORK"], network, target=f"{network.dst_ip}:{network.dst_port or ''}", evidence={"seconds_after_launch": round(elapsed, 3)}, event_ids=[process.id, network.id]))
+                if process.process_pid in dropped_by_pid:
+                    drop = dropped_by_pid[process.process_pid]
+                    correlated.append(finding(CORRELATION_SPECS["DROPPED_EXEC_NETWORK"], network, target=f"{network.dst_ip}:{network.dst_port or ''}", evidence={"process_path": process.process_path}, event_ids=sorted(set(drop.event_ids + [network.id]))))
+
+    for pid, queries in dns.items():
+        for network in networks.get(pid, []):
+            candidates = [query for query in queries if 0 <= _seconds(query.timestamp, network.timestamp) <= 60]
+            if candidates:
+                query = candidates[-1]
+                correlated.append(finding(CORRELATION_SPECS["DNS_NETWORK_CORRELATION"], network, target=network.domain or network.dst_ip, evidence={"domain": query.domain, "remote_ip": network.dst_ip}, event_ids=[query.id, network.id]))
+                break
+
+    all_findings = sorted({item.id: item for item in atomic_findings + correlated}.values(), key=lambda item: (-item.score, item.timestamp, item.id))
+    chains = build_chains(events, all_findings)
+    return all_findings, chains
+
+
+def build_chains(events: list[NormalizedEvent], findings: list[Finding]) -> list[BehaviorChain]:
+    by_pid: dict[int, list[Finding]] = defaultdict(list)
+    for item in findings:
+        if item.process_pid: by_pid[item.process_pid].append(item)
+    processes = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
+    chains: list[BehaviorChain] = []
+    for pid, items in by_pid.items():
+        categories = {item.category for item in items if item.severity != "info"}
+        meaningful = [item for item in items if item.score >= 10]
+        if len(meaningful) < 2 or len(categories) < 2:
+            continue
+        scores = sorted((item.score for item in meaningful), reverse=True)
+        score = min(100, round(15 + scores[0] + sum(scores[1:4]) * 0.45 + len(categories) * 5))
+        rule_ids = {item.rule_id for item in meaningful}
+        if {"FILE_DROP_EXECUTED", "DROPPED_EXEC_NETWORK"} <= rule_ids:
+            title = "Dropped executable launched and established network access"
+        elif "REG_PERSISTENCE" in rule_ids and any(item.category == "network" for item in meaningful):
+            title = "Process established persistence and network access"
+        elif any(rule.startswith("OFFICE_") or rule.startswith("BROWSER_") for rule in rule_ids):
+            title = "Suspicious parent-child execution chain with follow-on activity"
+        else:
+            title = "Correlated suspicious behavior across telemetry categories"
+        event_ids = sorted({event_id for item in meaningful for event_id in item.event_ids})
+        started, ended = min(item.timestamp for item in meaningful), max(item.timestamp for item in meaningful)
+        process = processes.get(pid)
+        chains.append(BehaviorChain(
+            chain_id=stable_id("chain", pid, *event_ids), score=score, severity=severity_for_score(score),
+            title=title, description=f"{len(meaningful)} findings across {len(categories)} categories are associated with the same process.",
+            processes=[{"pid": pid, "name": process.process_name if process else meaningful[0].process_name, "path": process.process_path if process else None}],
+            event_ids=event_ids, findings=[item.id for item in meaningful], started_at=started, ended_at=ended,
+        ))
+    return sorted(chains, key=lambda chain: (-chain.score, chain.started_at))

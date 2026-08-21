@@ -49,7 +49,7 @@ def ensure_demo() -> Analysis:
                 checkpoint_name="clean-baseline", sysmon_installed=True, sysmon_running=True,
                 collector_versions_json='{"sysmon":"15.x","procmon":"4.x"}',
                 captured_at=datetime(2026, 8, 21, 9, 14, 0, tzinfo=timezone.utc),
-                raw_json='{"schema":"localrun.lab-context/v1","demo":true}',
+                raw_json='{"schema":"localrun.lab-context/v1","demo":true,"network_isolated":true,"internet_access":false,"default_gateway_present":false,"dns_present":false,"shared_resources_enabled":false,"agent_version":"demo"}',
             ))
             db.commit()
         return analysis

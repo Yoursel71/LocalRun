@@ -7,6 +7,13 @@
   "network_mode": "internal",
   "checkpoint_name": "clean-baseline",
   "checkpoint_created_at": "2026-08-21T08:00:00Z",
+  "network_isolated": true,
+  "internet_access": false,
+  "default_gateway_present": false,
+  "dns_present": false,
+  "checkpoint_age": "1 hour",
+  "shared_resources_enabled": false,
+  "agent_version": "0.1.0",
   "sysmon_installed": true,
   "sysmon_running": true,
   "collector_versions": {
