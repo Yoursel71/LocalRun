@@ -27,8 +27,6 @@ internal sealed class EtwCollector : IDisposable
             throw new InvalidOperationException("Native kernel ETW capture requires an elevated Administrator console.");
 
         session = new TraceEventSession($"LocalRun-{sessionId}") { StopOnDispose = true };
-        session.Source.Kernel.All += OnKernelEvent;
-        session.Source.Dynamic.All += OnDynamicEvent;
         session.EnableKernelProvider(
             KernelTraceEventParser.Keywords.Process |
             KernelTraceEventParser.Keywords.ImageLoad |
@@ -37,6 +35,8 @@ internal sealed class EtwCollector : IDisposable
             KernelTraceEventParser.Keywords.Registry |
             KernelTraceEventParser.Keywords.NetworkTCPIP);
         session.EnableProvider("Microsoft-Windows-DNS-Client", TraceEventLevel.Informational, ulong.MaxValue);
+        session.Source.Kernel.All += OnKernelEvent;
+        session.Source.Dynamic.All += OnDynamicEvent;
         processingTask = Task.Run(() => session.Source.Process(), cancellationToken);
     }
 
