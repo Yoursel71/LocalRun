@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from threading import Barrier
 
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from localrun.main import app
 from localrun.models import NormalizedEvent
 from localrun.schemas import EventCreate
 from localrun.service import store_analysis
+from localrun.yara import engine as yara_module
 
 START = datetime(2026, 8, 21, 12, 0, tzinfo=timezone.utc)
 
@@ -239,3 +241,114 @@ def test_old_registry_noise_is_hidden_from_detection_but_raw_api_keeps_it():
     with TestClient(app) as client:
         raw = client.get(f"/api/analyses/{analysis_id}/events", params={"category": "registry"}).json()
     assert len(raw) == 3
+
+
+def signed_metadata(publisher: str = "Microsoft Corporation") -> str:
+    return f'{{"signed":true,"signature_valid":"true","publisher":"{publisher}"}}'
+
+
+def test_signed_system_sc_start_is_explainably_suppressed():
+    rows = [
+        event(0, "process", "create", pid=800, ppid=4, name="svchost.exe", path=r"C:\Windows\System32\svchost.exe", target="svchost.exe -k netsvcs"),
+        event(.1, "process", "metadata", pid=800, name="svchost.exe", path=r"C:\Windows\System32\svchost.exe", detail=signed_metadata()),
+        event(1, "process", "create", pid=801, ppid=800, name="sc.exe", path=r"C:\Windows\System32\sc.exe", target="sc.exe start wuauserv"),
+        event(1.1, "process", "metadata", pid=801, name="sc.exe", path=r"C:\Windows\System32\sc.exe", detail=signed_metadata()),
+    ]
+    analysis_id = create_analysis("trusted-sc-start-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert not any(item.rule_id == "SERVICE_INTERACTIVE_CHILD" for item in result.findings)
+    suppressed = next(item for item in result.suppressed_findings if item.rule_id == "SERVICE_INTERACTIVE_CHILD")
+    assert "known Windows service" in (suppressed.suppressed_reason or "")
+    assert next(item for item in result.process_risks if item.process_pid == 801).trust_score >= 80
+
+
+def test_browser_dns_https_activity_stays_background():
+    rows = [event(0, "process", "create", pid=820, name="chrome.exe", path=r"C:\Program Files\Google\Chrome\Application\chrome.exe", detail='{"signed":true,"signature_valid":"true","publisher":"Google LLC"}')]
+    rows += [event(index / 10, "dns", "query", pid=820, name="chrome.exe", domain=f"cdn{index % 3}.example", protocol="dns") for index in range(1, 14)]
+    rows += [event(2 + index / 10, "network", "connect", pid=820, name="chrome.exe", dst_ip=f"203.0.113.{index}", dst_port=443, protocol="tcp") for index in range(1, 5)]
+    analysis_id = create_analysis("browser-background-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert result.verdict.score < 20
+    assert not result.findings
+    assert result.suppressed_findings
+
+
+def test_runtime_dll_extraction_does_not_create_medium_verdict():
+    rows = [
+        event(0, "process", "create", pid=830, name="installer.exe", path=r"C:\Program Files\Vendor\installer.exe"),
+        event(1, "file", "create", pid=830, name="installer.exe", target=r"C:\Users\User\AppData\Local\Temp\VCRUNTIME140.dll"),
+        event(2, "file", "create", pid=830, name="installer.exe", target=r"C:\Users\User\AppData\Local\Temp\python312.dll"),
+    ]
+    analysis_id = create_analysis("runtime-dll-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert result.verdict.score < 20
+    assert not result.findings
+    runtime = next(item for item in result.suppressed_findings if item.rule_id == "FILE_TEMP_RUNTIME_DLL")
+    assert runtime.evidence["occurrence_count"] == 2
+    assert len(runtime.evidence["targets"]) == 2
+
+
+def test_unsigned_appdata_and_masquerading_system_name_remain_high_signal():
+    rows = [
+        event(0, "process", "create", pid=840, name="virus-launcher.exe", path=r"C:\Users\User\AppData\Roaming\virus-launcher.exe", detail='{"signed":false,"signature_valid":"false"}'),
+        event(1, "process", "create", pid=841, ppid=840, name="svchost.exe", path=r"C:\Users\User\AppData\svchost.exe", detail='{"signed":false,"signature_valid":"false"}'),
+    ]
+    analysis_id = create_analysis("masquerade-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings}
+    assert {"PROC_APPDATA_EXEC", "UNSIGNED_USER_EXEC", "SYSTEM_NAME_MASQUERADE"} <= rules
+    assert next(item for item in result.process_risks if item.process_pid == 841).score >= 60
+    assert result.root_process and result.root_process["pid"] in {840, 841}
+
+
+def test_cross_pid_sample_chain_and_root_selection():
+    analysis_id = create_analysis("cross-pid-root-fixture", suspicious_events())
+    with TestClient(app) as client:
+        response = client.put(f"/api/analyses/{analysis_id}/root-process", json={"process_pid": 200})
+        assert response.status_code == 200
+        triage = client.get(f"/api/analyses/{analysis_id}/triage").json()
+    assert triage["root_process"]["pid"] == 200
+    assert triage["root_process"]["inferred"] is False
+    assert any(len(chain["processes"]) >= 2 for chain in triage["chains"])
+    assert any(risk["sample_tree"] for risk in triage["process_risks"] if risk["process_pid"] == 300)
+
+
+def test_yara_engine_is_optional_handles_broken_rules_and_caches(monkeypatch, tmp_path):
+    scans = {"count": 0}
+
+    class Match:
+        rule = "Synthetic_Combination"
+        tags = ["synthetic"]
+        meta = {"description": "Synthetic defensive match", "severity": "high"}
+
+    class Rules:
+        def match(self, path, timeout):
+            scans["count"] += 1
+            data = Path(path).read_bytes()
+            return [Match()] if all(value in data for value in (b"powershell", b"FromBase64String", b"Invoke-Expression")) else []
+
+    class FakeYara:
+        @staticmethod
+        def compile(filepath):
+            if "BROKEN" in Path(filepath).read_text(errors="ignore"): raise ValueError("invalid synthetic rule")
+            return Rules()
+
+    external = tmp_path / "rules"
+    external.mkdir()
+    (external / "valid.yar").write_text("rule Valid { condition: true }")
+    (external / "broken.yar").write_text("BROKEN")
+    sample = tmp_path / "sample.ps1"
+    sample.write_bytes(b"powershell FromBase64String Invoke-Expression")
+    monkeypatch.setattr(yara_module, "yara", FakeYara())
+    engine = yara_module.YaraEngine(external)
+    assert engine.status()["rules_loaded"] >= 1
+    assert len(engine.status()["compilation_errors"]) == 1
+    first = engine.scan_file(sample)
+    count = scans["count"]
+    assert first and first[0]["rule"] == "Synthetic_Combination"
+    assert engine.scan_file(sample) == first
+    assert scans["count"] == count

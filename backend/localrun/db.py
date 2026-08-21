@@ -34,6 +34,9 @@ def init_db() -> None:
 
     Base.metadata.create_all(engine)
     with engine.begin() as connection:
+        columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(analyses)")}
+        if "root_process_pid" not in columns:
+            connection.exec_driver_sql("ALTER TABLE analyses ADD COLUMN root_process_pid INTEGER")
         # create_all does not add indexes to pre-existing SQLite tables.
         connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS idx_events_analysis_id ON events (analysis_id, id)")
         connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS idx_events_analysis_ts ON events (analysis_id, timestamp)")

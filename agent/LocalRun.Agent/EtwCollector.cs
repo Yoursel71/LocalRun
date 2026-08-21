@@ -17,6 +17,7 @@ internal sealed class EtwCollector : IDisposable
     private readonly ConcurrentDictionary<string, byte> kernelEventNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> dnsEventNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly TelemetryCounters counters = new();
+    private readonly FileTrustInspector trustInspector = new();
     private TraceEventSession? session;
     private Task? processingTask;
     private Task? diagnosticsTask;
@@ -127,14 +128,21 @@ internal sealed class EtwCollector : IDisposable
         catch (Exception exception) { Debug.WriteLine($"Ignored undecodable ETW event {data.EventName}: {exception.Message}"); }
     }
 
-    private void EmitProcess(TraceEvent data, string action) => Publish(new TelemetryEvent
+    private void EmitProcess(TraceEvent data, string action)
     {
-        Timestamp = Timestamp(data), Category = "process", Action = action,
-        ProcessId = ValidPid(data.ProcessID), ParentProcessId = Integer(data, "ParentID", "ParentProcessID"),
-        ProcessName = Text(data, "ImageFileName") ?? data.ProcessName,
-        CommandLine = Text(data, "CommandLine"), Path = Text(data, "ImageFileName", "FileName"),
-        Metadata = new() { ["etw_event"] = data.EventName }
-    });
+        var path = Text(data, "ImageFileName", "FileName");
+        var pid = ValidPid(data.ProcessID);
+        var name = Path.GetFileName(path) is { Length: > 0 } fileName ? fileName : data.ProcessName;
+        Publish(new TelemetryEvent
+        {
+            Timestamp = Timestamp(data), Category = "process", Action = action,
+            ProcessId = pid, ParentProcessId = Integer(data, "ParentID", "ParentProcessID"),
+            ProcessName = name, CommandLine = Text(data, "CommandLine"), Path = path,
+            Metadata = new() { ["etw_event"] = data.EventName }
+        });
+        if (action == "create" && pid is not null && !string.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path))
+            _ = EnrichProcessAsync(path, pid.Value, name);
+    }
 
     private void EmitFile(TraceEvent data, string action)
     {
@@ -154,14 +162,15 @@ internal sealed class EtwCollector : IDisposable
         var eventName = data.EventName;
         var key = Text(data, "KeyName", "KeyPath");
         if (string.IsNullOrWhiteSpace(key)) return;
+        var valueName = Text(data, "ValueName");
         var item = new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "registry", Action = action,
             ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, RegistryKey = key,
-            Metadata = new() { ["value_name"] = Text(data, "ValueName"), ["etw_event"] = eventName }
+            Metadata = new() { ["value_name"] = valueName, ["etw_event"] = eventName }
         };
         Publish(item);
-        if (IsPersistenceKey(key)) Publish(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
+        if (IsPersistenceKey(key, valueName)) Publish(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
     }
 
     private void EmitNetwork(TraceEvent data, string protocol, string action) => Publish(new TelemetryEvent
@@ -191,13 +200,30 @@ internal sealed class EtwCollector : IDisposable
         {
             await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+            var metadata = new Dictionary<string, object?>();
+            try { metadata = (await trustInspector.InspectAsync(path, cancellationToken).ConfigureAwait(false)).ToMetadata(); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or CryptographicException) { }
             Publish(new TelemetryEvent
             {
                 Category = "file", Action = "hash", ProcessId = ValidPid(processId), ProcessName = processName,
-                Path = path, Sha256 = Convert.ToHexString(hash).ToLowerInvariant()
+                Path = path, Sha256 = Convert.ToHexString(hash).ToLowerInvariant(), Metadata = metadata,
             });
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+    }
+
+    private async Task EnrichProcessAsync(string path, int processId, string? processName)
+    {
+        try
+        {
+            var result = await trustInspector.InspectAsync(path, cancellationToken).ConfigureAwait(false);
+            Publish(new TelemetryEvent
+            {
+                Category = "process", Action = "metadata", ProcessId = processId,
+                ProcessName = processName, Path = path, Metadata = result.ToMetadata(),
+            });
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or CryptographicException) { }
     }
 
     private void Publish(TelemetryEvent item)
@@ -243,7 +269,17 @@ internal sealed class EtwCollector : IDisposable
     }
 
     private static bool IsExecutable(string path) => new[] { ".exe", ".dll", ".sys", ".scr", ".com" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
-    private static bool IsPersistenceKey(string key) => new[] { "\\CurrentVersion\\Run", "\\CurrentVersion\\RunOnce", "\\Winlogon", "\\Services\\", "\\TaskCache\\" }.Any(value => key.Contains(value, StringComparison.OrdinalIgnoreCase));
+    private static bool IsPersistenceKey(string key, string? valueName)
+    {
+        var path = key.Replace('/', '\\').TrimEnd('\\');
+        var value = valueName ?? "";
+        if (System.Text.RegularExpressions.Regex.IsMatch(path, @"\\Software\\(?:WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Run(?:Once)?(?:\\[^\\]+)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return true;
+        if (path.Contains(@"\Image File Execution Options\", StringComparison.OrdinalIgnoreCase) && value.Equals("Debugger", StringComparison.OrdinalIgnoreCase)) return true;
+        if (path.Contains(@"\System\CurrentControlSet\Services\", StringComparison.OrdinalIgnoreCase) && new[] { "ImagePath", "ServiceDll" }.Contains(value, StringComparer.OrdinalIgnoreCase)) return true;
+        return path.EndsWith(@"\Shell\Open\Command", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("AppInit_DLLs", StringComparison.OrdinalIgnoreCase)
+            || (path.EndsWith(@"\Winlogon", StringComparison.OrdinalIgnoreCase) && new[] { "Shell", "Userinit", "Taskman" }.Contains(value, StringComparer.OrdinalIgnoreCase));
+    }
     private static DateTimeOffset Timestamp(TraceEvent data) => new(data.TimeStamp.ToUniversalTime());
     private static int? ValidPid(int value) => value > 0 ? value : null;
     private static string? Text(TraceEvent data, params string[] names) => Value(data, names)?.ToString();

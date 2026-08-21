@@ -44,12 +44,16 @@ import type {
   IOC,
   LabContext,
   Process,
+  ProcessGroup,
   ProcessRisk,
+  RootProcess,
   Severity,
   Summary,
   TriageResponse,
   Verdict,
   View,
+  YaraMatch,
+  YaraStatus,
 } from "./types";
 
 const API = "/api";
@@ -77,6 +81,7 @@ const nav: {
   { id: "network", label: "Network", icon: Network, category: "network" },
   { id: "dns", label: "DNS", icon: Globe2, category: "dns" },
   { id: "timeline", label: "Timeline", icon: Activity },
+  { id: "yara", label: "Signatures / YARA", icon: ShieldCheck },
   { id: "iocs", label: "IOCs", icon: Radar },
 ];
 const tones: Record<string, string> = {
@@ -180,6 +185,13 @@ export default function App() {
     [risks, setRisks] = useState<ProcessRisk[]>([]),
     [verdict, setVerdict] = useState<Verdict | null>(null),
     [iocs, setIocs] = useState<IOC[]>([]);
+  const [suppressed, setSuppressed] = useState<Finding[]>([]),
+    [suppressedTotal, setSuppressedTotal] = useState(0),
+    [showSuppressed, setShowSuppressed] = useState(false),
+    [processGroups, setProcessGroups] = useState<ProcessGroup[]>([]),
+    [rootProcess, setRootProcess] = useState<RootProcess | null>(null),
+    [yaraMatches, setYaraMatches] = useState<YaraMatch[]>([]),
+    [yaraStatus, setYaraStatus] = useState<YaraStatus | null>(null);
   const [view, setView] = useState<View>("overview"),
     [source, setSource] = useState("all"),
     [query, setQuery] = useState(""),
@@ -298,6 +310,12 @@ export default function App() {
         setChains(triage.chains);
         setRisks(triage.process_risks);
         setIocs(triage.iocs);
+        setSuppressed(triage.suppressed_findings);
+        setSuppressedTotal(triage.suppressed_total);
+        setProcessGroups(triage.process_groups);
+        setRootProcess(triage.root_process);
+        setYaraMatches(triage.yara_matches);
+        setYaraStatus(triage.yara_status);
       })
       .catch((e) => setError(e.message));
   }, [analysisId, triageReload]);
@@ -348,7 +366,7 @@ export default function App() {
   }, [events, category, source, processPid, deferredQuery, view, registryRaw]);
   const visibleFindings = useMemo(() => {
     const needle = deferredQuery.trim().toLowerCase();
-    return findings.filter(
+    return [...findings, ...(showSuppressed ? suppressed : [])].filter(
       (item) =>
         (!processPid || item.process_pid === processPid) &&
         (!needle ||
@@ -356,7 +374,7 @@ export default function App() {
             .toLowerCase()
             .includes(needle)),
     );
-  }, [findings, processPid, deferredQuery]);
+  }, [findings, suppressed, showSuppressed, processPid, deferredQuery]);
   const sources = Object.keys(summary?.sources || {}),
     current = analyses.find((item) => item.id === analysisId),
     riskMap = useMemo(
@@ -446,11 +464,26 @@ export default function App() {
     setSelectedEvent(null);
   }
 
+  async function markSample(pid: number) {
+    if (!analysisId) return;
+    await fetchJSON(`${API}/analyses/${analysisId}/root-process`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ process_pid: pid }),
+    });
+    setTriageReload((value) => value + 1);
+  }
+
   const center = (() => {
     if (view === "overview")
       return (
         <>
           <VerdictPanel verdict={verdict} />
+          <BackgroundSummary
+            count={suppressedTotal}
+            showing={showSuppressed}
+            onToggle={() => setShowSuppressed((value) => !value)}
+          />
           <FindingList
             findings={visibleFindings.slice(0, 6)}
             title="Top contributing findings"
@@ -469,6 +502,7 @@ export default function App() {
             title="Suspicious behavior"
           />
           <ChainPanel chains={chains} />
+          <BackgroundSummary count={suppressedTotal} showing={showSuppressed} onToggle={() => setShowSuppressed((value) => !value)} />
         </>
       );
     if (view === "registry")
@@ -534,6 +568,7 @@ export default function App() {
         </>
       );
     if (view === "iocs") return <IocTable iocs={iocs} />;
+    if (view === "yara") return <YaraPanel matches={yaraMatches} status={yaraStatus} />;
     if (view === "timeline")
       return (
         <InvestigationTimeline
@@ -808,8 +843,11 @@ export default function App() {
             <ProcessTree
               processes={processes}
               risks={riskMap}
+              groups={processGroups}
+              rootProcess={rootProcess}
               selectedPid={processPid}
               onSelect={setProcessPid}
+              onMarkSample={markSample}
             />
             <IocPanel iocs={iocs} />
           </aside>
@@ -858,11 +896,18 @@ function VerdictPanel({ verdict }: { verdict: Verdict | null }) {
         <h2>{verdict.level}</h2>
         <p>{verdict.explanation}</p>
         <div className="verdict-facts">
+          <b>Confidence: {verdict.confidence}</b>
           <b>{verdict.high_critical_findings} high/critical</b>
           <b>{verdict.suspicious_processes} suspicious processes</b>
           <b>{verdict.persistence_findings} persistence</b>
           <b>{verdict.network_indicators} network indicators</b>
+          <b>{verdict.suppressed_findings} background observations</b>
         </div>
+        {!!verdict.primary_reasons.length && (
+          <ol className="primary-reasons">
+            {verdict.primary_reasons.map((reason) => <li key={reason}>{reason}</li>)}
+          </ol>
+        )}
       </div>
     </div>
   );
@@ -904,6 +949,7 @@ function FindingList({
                 </summary>
                 <pre>{JSON.stringify(item.evidence, null, 2)}</pre>
               </details>
+              {item.suppressed_reason && <small className="suppressed-reason">Background: {item.suppressed_reason}</small>}
             </div>
           </article>
         ))}
@@ -913,6 +959,33 @@ function FindingList({
             software is safe.
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function BackgroundSummary({ count, showing, onToggle }: { count: number; showing: boolean; onToggle: () => void }) {
+  return (
+    <div className="panel background-summary">
+      <div><ShieldCheck size={16} /><strong>Background activity</strong><span>{count.toLocaleString()} suppressed low-confidence observations</span></div>
+      <button className="quiet-button" onClick={onToggle}>{showing ? "Hide suppressed findings" : "Show suppressed findings"}</button>
+    </div>
+  );
+}
+
+function YaraPanel({ matches, status }: { matches: YaraMatch[]; status: YaraStatus | null }) {
+  return (
+    <div className="panel finding-panel">
+      <div className="panel-title"><div><ShieldCheck size={16} /><strong>Defensive YARA matches</strong><span>{matches.length}</span></div></div>
+      <p className="panel-note">Rules loaded: {status?.rules_loaded ?? 0} · Compilation errors: {status?.compilation_errors.length ?? 0} · {status?.available ? "scanner available" : "install localrun[yara] to enable scanning"}</p>
+      <div className="finding-list">
+        {matches.map((match) => (
+          <article className="finding-card" key={`${match.sha256}-${match.namespace}-${match.rule}`}>
+            <SeverityBadge severity={match.severity} score={match.score} />
+            <div><h3>{match.rule}</h3><p>{String(match.meta.description || "Defensive YARA rule matched the artifact.")}</p><code>{match.file}</code><small>SHA-256 {match.sha256}</small></div>
+          </article>
+        ))}
+        {!matches.length && <div className="empty">No YARA matches. Files are never executed by this scanner.</div>}
       </div>
     </div>
   );
@@ -1393,20 +1466,46 @@ function LabPosture({
 function ProcessTree({
   processes,
   risks,
+  groups,
+  rootProcess,
   selectedPid,
   onSelect,
+  onMarkSample,
 }: {
   processes: Process[];
   risks: Map<number, ProcessRisk>;
+  groups: ProcessGroup[];
+  rootProcess: RootProcess | null;
   selectedPid: number | null;
   onSelect: (pid: number | null) => void;
+  onMarkSample: (pid: number) => void;
 }) {
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
+  const [showSystem, setShowSystem] = useState(false),
+    [showTrusted, setShowTrusted] = useState(false),
+    [onlySuspicious, setOnlySuspicious] = useState(false);
+  const prioritized = useMemo(() => {
+    const byPid = new Map(processes.map((process) => [process.pid, process]));
+    const keep = new Set<number>();
+    processes.forEach((process) => {
+      const risk = risks.get(process.pid),
+        system = (process.path || "").toLowerCase().startsWith("c:\\windows\\"),
+        trusted = (risk?.trust_score || 0) >= 75,
+        suspicious = (risk?.score || 0) >= 40,
+        sample = risk?.sample_tree || process.pid === rootProcess?.pid;
+      if (sample || suspicious || (!onlySuspicious && ((!system && !trusted) || showSystem && system || showTrusted && trusted))) keep.add(process.pid);
+    });
+    [...keep].forEach((pid) => {
+      let parent = byPid.get(pid)?.ppid;
+      while (parent && byPid.has(parent) && !keep.has(parent)) { keep.add(parent); parent = byPid.get(parent)?.ppid; }
+    });
+    return processes.filter((process) => keep.has(process.pid));
+  }, [processes, risks, rootProcess, showSystem, showTrusted, onlySuspicious]);
   const rows = useMemo(() => {
     const byParent = new Map<number, Process[]>(),
-      known = new Set(processes.map((process) => process.pid)),
+      known = new Set(prioritized.map((process) => process.pid)),
       roots: Process[] = [];
-    processes.forEach((process) => {
+    prioritized.forEach((process) => {
       if (
         !process.ppid ||
         !known.has(process.ppid) ||
@@ -1430,9 +1529,9 @@ function ProcessTree({
         children.forEach((child) => visit(child, depth + 1));
     };
     roots.forEach((process) => visit(process, 0));
-    processes.forEach((process) => visit(process, 0));
+    prioritized.forEach((process) => visit(process, 0));
     return result;
-  }, [processes, collapsed]);
+  }, [prioritized, collapsed]);
   const renderedRows = rows.slice(-1000);
   return (
     <div className="panel process-panel">
@@ -1443,6 +1542,14 @@ function ProcessTree({
           <span>{processes.length}</span>
         </div>
       </div>
+      <div className="tree-filters">
+        <button className={showSystem ? "active" : ""} onClick={() => setShowSystem((value) => !value)}>System</button>
+        <button className={showTrusted ? "active" : ""} onClick={() => setShowTrusted((value) => !value)}>Trusted</button>
+        <button className={onlySuspicious ? "active" : ""} onClick={() => setOnlySuspicious((value) => !value)}>Only suspicious</button>
+      </div>
+      {!!groups.filter((group) => group.trusted && group.instance_count > 1).length && (
+        <details className="process-groups"><summary>Background process groups</summary>{groups.filter((group) => group.trusted && group.instance_count > 1).slice(0, 8).map((group) => <div key={group.name || group.pids.join("-")}><b>{group.name}</b><span>{group.instance_count} instances · {group.event_count.toLocaleString()} events</span></div>)}</details>
+      )}
       <div className="tree">
         {renderedRows.map(({ process, depth, children }, index) => {
           const risk = risks.get(process.pid);
@@ -1503,11 +1610,14 @@ function ProcessTree({
                         : ""}
                     </em>
                   )}
+                  {risk && <em>Trust {risk.trust_score}/100{risk.publisher ? ` · ${risk.publisher}` : ""}{risk.sample_tree ? " · sample tree" : ""}</em>}
+                  {process.pid === rootProcess?.pid && <em>Sample root {rootProcess.inferred ? "(inferred)" : "(selected)"}</em>}
                 </div>
                 {risk && (
                   <SeverityBadge severity={risk.severity} score={risk.score} />
                 )}
               </button>
+              {process.pid !== rootProcess?.pid && <button className="mark-sample" onClick={() => onMarkSample(process.pid)} title="Prioritize this process and its descendants">Mark sample</button>}
             </div>
           );
         })}

@@ -20,10 +20,10 @@ from sqlalchemy.orm import Session
 
 from .db import SessionLocal, init_db
 from .detection import analyze
-from .detection.engine import analyze_with_cache_status
+from .detection.engine import analyze_with_cache_status, invalidate_analysis_cache
 from .ingest import parse_autoruns_csv, parse_fakenet_log, parse_pcap, parse_procmon_csv, parse_regshot_diff, parse_sysmon_evtx
 from .models import AgentSession, Analysis, LabContext, NormalizedEvent
-from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport
+from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport, RootProcessUpdate
 from .seed import ensure_demo
 from .service import store_agent_events, store_analysis
 
@@ -297,6 +297,13 @@ def triage(analysis_id: int, db: Db, finding_limit: int = Query(1000, ge=1, le=5
         "chains": [item.as_dict() for item in result.chains[:1000]],
         "process_risks": [item.as_dict() for item in result.process_risks[:5000]],
         "iocs": result.iocs[:2000],
+        "suppressed_findings": [item.as_dict() for item in result.suppressed_findings[:1000]],
+        "suppressed_total": len(result.suppressed_findings),
+        "trust_contexts": result.trust_contexts,
+        "process_groups": result.process_groups,
+        "root_process": result.root_process,
+        "yara_matches": result.yara_matches[:500],
+        "yara_status": result.yara_status,
         "raw_event_count": result.raw_event_count,
         "normalized_event_count": result.normalized_event_count,
         "cache_hit": cache_hit,
@@ -308,10 +315,11 @@ def findings(
     analysis_id: int, db: Db, severity: str | None = None, category: str | None = None,
     process_pid: int | None = Query(default=None, ge=1), search: str | None = None,
     offset: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=1000),
+    include_suppressed: bool = False,
 ):
     _analysis_or_404(db, analysis_id)
     result = analyze(db, analysis_id)
-    rows = result.findings
+    rows = result.findings + (result.suppressed_findings if include_suppressed else [])
     if severity:
         allowed = {value.strip().lower() for value in severity.split(",")}
         rows = [item for item in rows if item.severity in allowed]
@@ -329,7 +337,8 @@ def findings(
 @app.get("/api/analyses/{analysis_id}/findings/{finding_id}")
 def finding_detail(analysis_id: int, finding_id: str, db: Db):
     _analysis_or_404(db, analysis_id)
-    item = next((item for item in analyze(db, analysis_id).findings if item.id == finding_id), None)
+    result = analyze(db, analysis_id)
+    item = next((item for item in result.findings + result.suppressed_findings if item.id == finding_id), None)
     if not item: raise HTTPException(404, "Finding not found")
     return item.as_dict()
 
@@ -366,6 +375,27 @@ def iocs(analysis_id: int, db: Db, type: str | None = None, minimum_risk: str | 
         needle = search.lower()
         rows = [item for item in rows if needle in item["value"].lower()]
     return rows
+
+
+@app.put("/api/analyses/{analysis_id}/root-process")
+def set_root_process(analysis_id: int, update: RootProcessUpdate, db: Db):
+    analysis = _analysis_or_404(db, analysis_id)
+    if update.process_pid is not None:
+        exists = db.scalar(select(func.count(NormalizedEvent.id)).where(
+            NormalizedEvent.analysis_id == analysis_id, NormalizedEvent.category == "process",
+            NormalizedEvent.action == "create", NormalizedEvent.process_pid == update.process_pid,
+        ))
+        if not exists: raise HTTPException(404, "Process not found in this analysis")
+    analysis.root_process_pid = update.process_pid
+    db.commit()
+    invalidate_analysis_cache(analysis_id)
+    return {"analysis_id": analysis_id, "root_process_pid": update.process_pid}
+
+
+@app.get("/api/yara/status")
+def yara_status():
+    from .yara import get_yara_engine
+    return get_yara_engine().status()
 
 
 @app.put("/api/analyses/{analysis_id}/lab-context")

@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, replace
+from pathlib import PureWindowsPath
+from typing import Any
+
+from ..models import NormalizedEvent
+from .models import Finding
+
+
+SYSTEM_NAMES = {
+    "svchost.exe", "services.exe", "lsass.exe", "csrss.exe", "wininit.exe",
+    "winlogon.exe", "smss.exe", "runtimebroker.exe", "searchapp.exe", "explorer.exe",
+}
+BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "iexplore.exe"}
+EXPECTED_PARENTS: dict[str, set[str]] = {
+    "svchost.exe": {"services.exe"}, "services.exe": {"wininit.exe"},
+    "lsass.exe": {"wininit.exe"}, "wininit.exe": {"smss.exe"},
+    "winlogon.exe": {"smss.exe"}, "runtimebroker.exe": {"svchost.exe"},
+}
+KNOWN_WINDOWS_SERVICES = {
+    "wuauserv", "bits", "cryptsvc", "eventlog", "windefend", "mpssvc", "dnscache",
+    "dhcp", "lanmanworkstation", "trustedinstaller", "usosvc", "dosvc", "schedule",
+}
+RUNTIME_DLL = re.compile(
+    r"^(?:vcruntime\d*(?:_\d+)?|msvcp\d+|python\d+|libcrypto[^\\]*|libssl[^\\]*|"
+    r"api-ms-win-[^\\]+|ucrtbase|numpy[^\\]*)\.dll$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ProcessTrust:
+    pid: int
+    score: int
+    trusted_context: tuple[str, ...]
+    suspicious_context: tuple[str, ...]
+    signed: bool | None = None
+    signature_valid: str = "unknown"
+    signer_subject: str | None = None
+    publisher: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "process_pid": self.pid, "trust_score": self.score,
+            "trusted_context": list(self.trusted_context),
+            "suspicious_context": list(self.suspicious_context),
+            "signed": self.signed, "signature_valid": self.signature_valid,
+            "signer_subject": self.signer_subject, "publisher": self.publisher,
+        }
+
+
+def metadata(event: NormalizedEvent) -> dict[str, Any]:
+    try:
+        value = json.loads(event.detail or "{}")
+        return value if isinstance(value, dict) else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def is_user_writable(path: str | None) -> bool:
+    value = (path or "").replace("/", "\\").lower()
+    return any(part in value for part in ("\\appdata\\", "\\temp\\", "\\tmp\\", "\\downloads\\", "\\desktop\\", "\\users\\public\\"))
+
+
+def is_protected_windows_path(path: str | None) -> bool:
+    value = (path or "").replace("/", "\\").lower()
+    return bool(re.match(r"^[a-z]:\\windows\\(?:system32|syswow64|winsxs)\\", value))
+
+
+def is_windows_apps_path(path: str | None) -> bool:
+    return "\\program files\\windowsapps\\" in (path or "").replace("/", "\\").lower()
+
+
+def is_browser(name: str | None) -> bool:
+    return (name or "").lower() in BROWSERS
+
+
+def is_runtime_dll(path: str | None) -> bool:
+    return bool(RUNTIME_DLL.match(PureWindowsPath(path or "").name))
+
+
+def is_benign_sc_start(command: str | None) -> bool:
+    match = re.search(r"(?:^|[\\\s])sc(?:\.exe)?\s+start\s+([\w.-]+)(?:\s|$)", command or "", re.IGNORECASE)
+    return bool(match and match.group(1).lower() in KNOWN_WINDOWS_SERVICES)
+
+
+def build_process_trust(events: list[NormalizedEvent]) -> dict[int, ProcessTrust]:
+    starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
+    enrichments: dict[int, dict[str, Any]] = {}
+    for event in events:
+        if event.category == "process" and event.action in {"create", "metadata"} and event.process_pid:
+            enrichments.setdefault(event.process_pid, {}).update(metadata(event))
+
+    result: dict[int, ProcessTrust] = {}
+    for pid, event in starts.items():
+        info = {**metadata(event), **enrichments.get(pid, {})}
+        name = (event.process_name or PureWindowsPath(event.process_path or "").name).lower()
+        parent = starts.get(event.process_ppid)
+        parent_name = (parent.process_name or "").lower() if parent else ""
+        path = event.process_path or ""
+        trusted: list[str] = []
+        suspicious: list[str] = []
+        score = 50
+        if is_protected_windows_path(path): trusted.append("protected_windows_path"); score += 20
+        if is_windows_apps_path(path): trusted.append("packaged_windows_application"); score += 12
+        signed = info.get("signed") if isinstance(info.get("signed"), bool) else None
+        signature_valid = str(info.get("signature_valid") or "unknown").lower()
+        publisher = info.get("publisher") or info.get("file_company")
+        signer = info.get("signer_subject")
+        microsoft = "microsoft" in f"{publisher or ''} {signer or ''}".lower()
+        if signed and signature_valid == "true": trusted.append("valid_authenticode_signature"); score += 15
+        elif signed: trusted.append("authenticode_signed"); score += 8
+        elif signed is False: suspicious.append("unsigned_executable"); score -= 12
+        if microsoft: trusted.append("microsoft_publisher"); score += 12
+        if name in SYSTEM_NAMES:
+            if is_protected_windows_path(path): trusted.append("known_system_binary_path"); score += 8
+            else: suspicious.append("system_looking_filename_outside_windows"); score -= 40
+        expected = EXPECTED_PARENTS.get(name)
+        if expected and parent_name:
+            if parent_name in expected: trusted.append("expected_parent"); score += 8
+            else: suspicious.append(f"unexpected_parent:{parent_name}"); score -= 12
+        if is_user_writable(path): suspicious.append("user_writable_executable_path"); score -= 28
+        command = (event.target or "").lower()
+        if any(token in command for token in (" -enc ", " -encodedcommand ", "javascript:", "frombase64string")):
+            suspicious.append("suspicious_command_line"); score -= 20
+        result[pid] = ProcessTrust(
+            pid, max(0, min(100, score)), tuple(dict.fromkeys(trusted)), tuple(dict.fromkeys(suspicious)),
+            signed, signature_valid, str(signer) if signer else None, str(publisher) if publisher else None,
+        )
+    return result
+
+
+def suppress_background_findings(
+    findings: list[Finding], trust: dict[int, ProcessTrust], events: list[NormalizedEvent],
+    sample_pids: set[int] | None = None,
+) -> tuple[list[Finding], list[Finding]]:
+    sample_pids = sample_pids or set()
+    starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
+    visible: list[Finding] = []
+    suppressed: list[Finding] = []
+    weak_network = {"FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "REPEATED_DNS"}
+    baseline_rules = weak_network | {"SERVICE_INTERACTIVE_CHILD", "FILE_TEMP_RUNTIME_DLL"}
+    for item in findings:
+        context = trust.get(item.process_pid or -1)
+        process = starts.get(item.process_pid)
+        reason: str | None = None
+        if item.rule_id == "FIRST_SEEN_DESTINATION":
+            reason = "First-seen destinations are retained as IOC context, not treated as suspicious evidence."
+        elif item.rule_id == "FILE_TEMP_RUNTIME_DLL":
+            reason = "Common runtime DLL extraction is background activity until execution, load, or another suspicious behavior is correlated."
+        elif item.rule_id in weak_network and is_browser(item.process_name):
+            reason = "Ordinary browser DNS/network activity has no suspicious child, persistence, or dropped-executable correlation."
+        elif item.rule_id == "SERVICE_INTERACTIVE_CHILD" and process and is_benign_sc_start(process.target) and context and context.score >= 70 and context.signed is True:
+            reason = "Trusted System32 sc.exe started a known Windows service with no suspicious correlated activity."
+        elif context and context.score >= 80 and item.rule_id in baseline_rules:
+            reason = "Trusted protected-path process with expected context and no high-confidence correlated activity."
+        elif sample_pids and item.process_pid not in sample_pids and item.score < 20:
+            reason = "Low-confidence observation is outside the selected sample process tree."
+        if reason:
+            suppressed.append(replace(item, suppressed_reason=reason))
+        else:
+            visible.append(item)
+    return visible, suppressed

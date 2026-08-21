@@ -19,6 +19,7 @@ class Analysis(Base):
     name: Mapped[str] = mapped_column(String(200))
     source_name: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    root_process_pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     events: Mapped[list["NormalizedEvent"]] = relationship(cascade="all, delete-orphan")
     lab_context: Mapped["LabContext | None"] = relationship(cascade="all, delete-orphan", uselist=False)
 

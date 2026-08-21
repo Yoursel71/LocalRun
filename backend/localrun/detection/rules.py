@@ -8,6 +8,7 @@ from pathlib import PureWindowsPath
 from typing import Any
 
 from ..models import NormalizedEvent
+from .baseline import ProcessTrust, is_runtime_dll
 from .models import Finding, Severity
 
 
@@ -44,6 +45,8 @@ SPECS = {
     "PROC_TEMP_EXEC": _spec("PROC_TEMP_EXEC", "Execution from a temporary directory", "A process image was launched from a user-writable temporary directory.", "medium", 24, "process"),
     "PROC_APPDATA_EXEC": _spec("PROC_APPDATA_EXEC", "Execution from AppData", "A process image was launched from a user-writable AppData directory.", "medium", 26, "process"),
     "PROC_USER_WRITABLE_EXEC": _spec("PROC_USER_WRITABLE_EXEC", "Execution from a user-writable directory", "The executable path is commonly writable by a standard user.", "low", 14, "process"),
+    "SYSTEM_NAME_MASQUERADE": _spec("SYSTEM_NAME_MASQUERADE", "System filename outside a Windows directory", "A process uses a Windows system filename from an unexpected, user-writable, or non-system path.", "high", 38, "process"),
+    "UNSIGNED_USER_EXEC": _spec("UNSIGNED_USER_EXEC", "Unsigned executable launched from a user-writable path", "Authenticode context indicates that a user-writable executable is unsigned.", "high", 30, "process"),
     "POWERSHELL_ENCODED": _spec("POWERSHELL_ENCODED", "PowerShell encoded command", "PowerShell used an encoded-command argument, which is noteworthy and often used to obscure intent.", "high", 36, "process"),
     "POWERSHELL_OBFUSCATED": _spec("POWERSHELL_OBFUSCATED", "Long or obfuscated PowerShell command", "PowerShell used a long command line or multiple common obfuscation constructs.", "medium", 25, "process"),
     "LOLBIN_MSHTA": _spec("LOLBIN_MSHTA", "Suspicious mshta usage", "mshta executed script, URL, or inline protocol content.", "high", 34, "process"),
@@ -55,6 +58,8 @@ SPECS = {
     "BROWSER_SHELL_CHILD": _spec("BROWSER_SHELL_CHILD", "Browser spawned a shell", "A browser process directly created a command or script interpreter.", "high", 34, "process"),
     "SERVICE_INTERACTIVE_CHILD": _spec("SERVICE_INTERACTIVE_CHILD", "Service process spawned an interactive tool", "A service-hosting process created an interactive administration or script tool.", "medium", 25, "process"),
     "FILE_TEMP_DROP": _spec("FILE_TEMP_DROP", "High-interest file created in Temp", "An executable or script was created in a temporary directory.", "medium", 22, "file"),
+    "FILE_TEMP_DLL": _spec("FILE_TEMP_DLL", "DLL created in Temp", "A DLL was extracted into a temporary directory. It becomes more important if it is loaded or executed.", "low", 8, "file"),
+    "FILE_TEMP_RUNTIME_DLL": _spec("FILE_TEMP_RUNTIME_DLL", "Runtime files created in Temp", "A common runtime DLL was extracted into a temporary directory.", "info", 3, "file"),
     "FILE_APPDATA_DROP": _spec("FILE_APPDATA_DROP", "High-interest file created in AppData", "An executable or script was created in AppData.", "medium", 24, "file"),
     "SCRIPT_CREATED": _spec("SCRIPT_CREATED", "Script file created", "A process created a PowerShell, command, JavaScript, VBScript, or HTA file.", "low", 12, "file"),
     "NEW_EXEC_HASH": _spec("NEW_EXEC_HASH", "New executable hash available", "A newly observed executable has a SHA-256 value available for investigation.", "info", 2, "file"),
@@ -156,9 +161,11 @@ def persistence_kind(target: str, value_name: str | None = None) -> str | None:
 
 def collapse_findings(findings: list[Finding]) -> list[Finding]:
     """Aggregate repeated observations into one explainable finding."""
+    semantic_rules = {"FILE_TEMP_DLL", "FILE_TEMP_RUNTIME_DLL", "FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION"}
     grouped: dict[tuple[str, int | None, str], list[Finding]] = {}
     for item in findings:
-        key = (item.rule_id, item.process_pid, (item.target or "").strip().lower())
+        target_key = "<semantic-group>" if item.rule_id in semantic_rules else (item.target or "").strip().lower()
+        key = (item.rule_id, item.process_pid, target_key)
         grouped.setdefault(key, []).append(item)
 
     collapsed: list[Finding] = []
@@ -167,24 +174,28 @@ def collapse_findings(findings: list[Finding]) -> list[Finding]:
         first, last = ordered[0], ordered[-1]
         event_ids = sorted({event_id for item in ordered for event_id in item.event_ids})
         evidence = dict(first.evidence)
+        targets = list(dict.fromkeys(item.target for item in ordered if item.target))
         if len(ordered) > 1:
             evidence.update({
                 "occurrence_count": len(ordered),
                 "first_seen": first.timestamp.isoformat(),
                 "last_seen": last.timestamp.isoformat(),
             })
+            if rule_id in semantic_rules: evidence["targets"] = targets[:100]
+        display_target = f"{len(targets)} grouped targets (expand evidence)" if rule_id in semantic_rules and len(targets) > 1 else first.target
         collapsed.append(Finding(
             id=stable_id(rule_id, pid, target_key), rule_id=first.rule_id,
             title=first.title, description=first.description, severity=first.severity,
             score=first.score, category=first.category, process_pid=first.process_pid,
-            process_name=first.process_name, target=first.target, event_ids=event_ids,
+            process_name=first.process_name, target=display_target, event_ids=event_ids,
             timestamp=first.timestamp, evidence=evidence,
         ))
     return sorted(collapsed, key=lambda item: (-item.score, item.timestamp, item.id))
 
 
-def evaluate_rules(events: list[NormalizedEvent]) -> list[Finding]:
+def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None) -> list[Finding]:
     findings: list[Finding] = []
+    trust = trust or {}
     process_starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     dns_counts: dict[int, list[NormalizedEvent]] = {}
     destinations: set[tuple[int | None, str | None, int | None]] = set()
@@ -196,6 +207,11 @@ def evaluate_rules(events: list[NormalizedEvent]) -> list[Finding]:
             if _is_temp(path): findings.append(finding(SPECS["PROC_TEMP_EXEC"], event, evidence={"path": event.process_path}))
             elif _is_appdata(path): findings.append(finding(SPECS["PROC_APPDATA_EXEC"], event, evidence={"path": event.process_path}))
             elif _is_user_writable(path): findings.append(finding(SPECS["PROC_USER_WRITABLE_EXEC"], event, evidence={"path": event.process_path}))
+            context = trust.get(event.process_pid or -1)
+            if context and "system_looking_filename_outside_windows" in context.suspicious_context:
+                findings.append(finding(SPECS["SYSTEM_NAME_MASQUERADE"], event, evidence=context.as_dict()))
+            if context and context.signed is False and "user_writable_executable_path" in context.suspicious_context:
+                findings.append(finding(SPECS["UNSIGNED_USER_EXEC"], event, evidence=context.as_dict()))
 
             if name in {"powershell.exe", "pwsh.exe"}:
                 if re.search(r"(?:-|/)(?:enc|encodedcommand)\b", command):
@@ -221,7 +237,11 @@ def evaluate_rules(events: list[NormalizedEvent]) -> list[Finding]:
                 findings.append(finding(SPECS["SERVICE_INTERACTIVE_CHILD"], event, evidence={"parent_pid": event.process_ppid, "parent_name": parent_name}))
 
         elif event.category == "file" and event.action == "create" and _extension(path) in HIGH_INTEREST_EXTENSIONS:
-            if _is_temp(path): findings.append(finding(SPECS["FILE_TEMP_DROP"], event, evidence={"path": event.target}))
+            extension = _extension(path)
+            if _is_temp(path) and extension == ".dll":
+                spec = SPECS["FILE_TEMP_RUNTIME_DLL"] if is_runtime_dll(path) else SPECS["FILE_TEMP_DLL"]
+                findings.append(finding(spec, event, evidence={"path": event.target}))
+            elif _is_temp(path): findings.append(finding(SPECS["FILE_TEMP_DROP"], event, evidence={"path": event.target}))
             elif _is_appdata(path): findings.append(finding(SPECS["FILE_APPDATA_DROP"], event, evidence={"path": event.target}))
             if _extension(path) in SCRIPT_EXTENSIONS: findings.append(finding(SPECS["SCRIPT_CREATED"], event, evidence={"path": event.target}))
             if _extension(path) in EXECUTABLE_EXTENSIONS and event.sha256: findings.append(finding(SPECS["NEW_EXEC_HASH"], event, evidence={"sha256": event.sha256}))

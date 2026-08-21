@@ -41,6 +41,11 @@ class AnalysisRead(BaseModel):
     name: str
     source_name: str | None
     created_at: datetime
+    root_process_pid: int | None = None
+
+
+class RootProcessUpdate(BaseModel):
+    process_pid: int | None = Field(default=None, ge=1)
 
 
 class LabContextImport(BaseModel):

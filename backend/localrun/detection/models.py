@@ -22,6 +22,7 @@ class Finding:
     event_ids: list[int]
     timestamp: datetime
     evidence: dict[str, Any] = field(default_factory=dict)
+    suppressed_reason: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -58,6 +59,14 @@ class ProcessRisk:
     severity: Severity
     reasons: list[dict[str, Any]]
     finding_count: int
+    trust_score: int = 50
+    trusted_context: list[str] = field(default_factory=list)
+    suspicious_context: list[str] = field(default_factory=list)
+    signed: bool | None = None
+    signature_valid: str = "unknown"
+    signer_subject: str | None = None
+    publisher: str | None = None
+    sample_tree: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -75,6 +84,9 @@ class Verdict:
     persistence_findings: int
     network_indicators: int
     ioc_count: int
+    confidence: Literal["low", "medium", "high"] = "low"
+    suppressed_findings: int = 0
+    primary_reasons: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

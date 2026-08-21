@@ -21,6 +21,7 @@ export type View =
   | "network"
   | "dns"
   | "timeline"
+  | "yara"
   | "iocs";
 
 export interface Analysis {
@@ -28,6 +29,7 @@ export interface Analysis {
   name: string;
   source_name: string | null;
   created_at: string;
+  root_process_pid: number | null;
 }
 
 export interface Event {
@@ -132,6 +134,7 @@ export interface Finding {
   event_ids: number[];
   timestamp: string;
   evidence: Record<string, unknown>;
+  suppressed_reason: string | null;
 }
 
 export interface FindingsResponse {
@@ -151,6 +154,13 @@ export interface TriageResponse {
   raw_event_count: number;
   normalized_event_count: number;
   cache_hit: boolean;
+  suppressed_findings: Finding[];
+  suppressed_total: number;
+  trust_contexts: Record<string, ProcessTrust>;
+  process_groups: ProcessGroup[];
+  root_process: RootProcess | null;
+  yara_matches: YaraMatch[];
+  yara_status: YaraStatus;
 }
 
 export interface BehaviorChain {
@@ -185,6 +195,14 @@ export interface ProcessRisk {
     finding_id: string;
   }[];
   finding_count: number;
+  trust_score: number;
+  trusted_context: string[];
+  suspicious_context: string[];
+  signed: boolean | null;
+  signature_valid: string;
+  signer_subject: string | null;
+  publisher: string | null;
+  sample_tree: boolean;
 }
 
 export interface Verdict {
@@ -204,6 +222,9 @@ export interface Verdict {
   persistence_findings: number;
   network_indicators: number;
   ioc_count: number;
+  confidence: "low" | "medium" | "high";
+  suppressed_findings: number;
+  primary_reasons: string[];
   raw_event_count: number;
   normalized_event_count: number;
 }
@@ -224,4 +245,54 @@ export interface IOC {
   finding_count: number;
   finding_ids: string[];
   risk_level: Severity;
+  connection_count: number;
+  sample_tree: boolean;
+  signers: string[];
+  yara_matches: YaraMatch[];
+}
+
+export interface ProcessTrust {
+  process_pid: number;
+  trust_score: number;
+  trusted_context: string[];
+  suspicious_context: string[];
+  signed: boolean | null;
+  signature_valid: string;
+  signer_subject: string | null;
+  publisher: string | null;
+}
+
+export interface ProcessGroup {
+  name: string | null;
+  pids: number[];
+  instance_count: number;
+  event_count: number;
+  high_risk_findings: number;
+  trusted: boolean;
+  breakout: boolean;
+}
+
+export interface RootProcess {
+  pid: number;
+  name: string | null;
+  path: string | null;
+  inferred: boolean;
+}
+
+export interface YaraMatch {
+  rule: string;
+  namespace: string;
+  tags: string[];
+  meta: Record<string, unknown>;
+  file: string;
+  sha256: string;
+  severity: Severity;
+  score: number;
+  process_pid?: number | null;
+}
+
+export interface YaraStatus {
+  available: boolean;
+  rules_loaded: number;
+  compilation_errors: { file: string; error: string }[];
 }

@@ -29,9 +29,9 @@ Procmon, Autoruns, Regshot, Sysmon, FakeNet-NG, Wireshark, and tshark are not re
 | --- | --- | --- |
 | Processes | Kernel ETW | Create, terminate, PID/PPID, image path, command line |
 | Files | Kernel ETW | Create, write, rename, delete |
-| Executable files | ETW + SHA-256 | Best-effort hashing after creation |
+| Executable files | ETW + SHA-256 + Authenticode | Best-effort hashing, signature, publisher, and version metadata with path/time caching |
 | Registry | Kernel ETW | Key/value create, modify, delete; KCB/open/query lifecycle noise is not buffered |
-| Persistence | Registry classification | Run/RunOnce, Winlogon, Services, TaskCache changes |
+| Persistence | Registry classification | Specific Run/RunOnce, Winlogon, service image/ServiceDll, IFEO debugger, AppInit DLL, and shell-command values |
 | Services | Windows Event Log | Create, modify, delete when emitted by Windows |
 | Scheduled tasks | Task Scheduler Operational log | Create, modify, delete |
 | Network | Kernel ETW | TCP/UDP connect, send, receive, local/remote endpoints |
@@ -42,7 +42,9 @@ Every native event includes an event ID, session ID, UTC timestamp, category, ac
 
 ## Behavioral detection and scoring
 
-LocalRun derives explainable findings from normalized telemetry in `backend/localrun/detection`. The engine currently covers contextual process execution, PowerShell and LOLBin command patterns, suspicious parent-child relationships, file drops, persistence-sensitive registry locations, services, scheduled tasks, DNS, and outbound connections.
+LocalRun derives explainable findings from normalized telemetry in `backend/localrun/detection`. The engine combines canonical path, Authenticode/publisher metadata, parentage, command line, user-writable paths, and behavior into a 0–100 process trust score. Trust modifies triage; it is never a filename allowlist. A system-looking executable outside its expected Windows path remains high signal.
+
+Low-confidence browser traffic, first-seen destinations, trusted Windows service activity, and common Temp runtime DLL extraction are retained as explainable background observations instead of dominating Suspicious results. Repeated observations are semantically grouped, while suspicious instances break out individually. Correlations follow parent/child relationships across PIDs and prioritize an inferred or operator-selected sample root.
 
 Detection is deterministic and cached by the latest append-only event generation. Concurrent requests for the same generation share one result. Legacy KCB/open/query observations are excluded before ORM materialization, and identical events inside 50 ms windows are suppressed in detection views; stored raw events are never deleted.
 
@@ -69,6 +71,8 @@ Triage API endpoints are available under each analysis:
 - `GET /api/analyses/{id}/chains` — retrieve correlated behavior chains.
 - `GET /api/analyses/{id}/process-risk` — retrieve per-process scores and reasons.
 - `GET /api/analyses/{id}/iocs` — filter derived indicators by type, risk, or search text.
+- `PUT /api/analyses/{id}/root-process` — set or clear the operator-selected sample process.
+- `GET /api/yara/status` — show optional YARA availability, loaded rule count, and isolated compilation errors.
 
 Existing analysis, event, import, and native-agent ingest endpoints remain backward compatible.
 
@@ -101,6 +105,8 @@ $env:LOCALRUN_AGENT_TOKEN = "replace-with-a-lab-only-token"
 ```
 
 Allow TCP port `8000` only on the isolated Hyper-V/lab network. Do not expose this development server to the internet. API documentation is available at `http://localhost:8000/docs`.
+
+Optional local YARA scanning can be enabled with `pip install -e ".[dev,yara]"`. Built-in rules are defensive combination rules; no community rules are downloaded. Set `LOCALRUN_YARA_RULE_DIR` to load additional local `.yar`/`.yara` files. A broken external rule is reported and does not stop analysis.
 
 ### 2. Start the dashboard on the host
 
@@ -160,11 +166,13 @@ The dashboard provides:
 
 - Explainable overview score and top contributing findings
 - Suspicious-behavior triage and correlated behavior chains
+- Confidence, primary verdict reasons, and an expandable suppressed-background count
 - Unified raw-event and detection timeline
-- Expandable, risk-aware process tree with PID filtering
+- Sample-root selection and a process tree that prioritizes suspicious ancestry while grouping trusted service/browser instances
 - Process, file, registry, service, scheduled-task, persistence, network, and DNS filters
 - Important/persistence registry separation without removing raw activity
 - Dedicated IOC pivots for hashes, domains, IPs, ports, executable paths, and registry keys
+- Defensive YARA/signature results with hash and process association when the backend can access an artifact
 - Event detail inspection and CSV export
 - Lab Safety warnings and optional evidence/lab-context import
 
@@ -251,6 +259,8 @@ dotnet test -c Release
 - Kernel ETW capture requires Administrator privileges.
 - ETW payload availability and event naming can vary between Windows builds.
 - Executable hashing is best-effort and requires the file to remain readable.
+- Authenticode/version enrichment is asynchronous and best-effort; catalog or chain verification can be reported as unknown when Windows cannot validate it locally.
+- Backend YARA scanning only examines artifact paths accessible on the backend. Guest-only paths remain associated by telemetry/hash but cannot be scanned until evidence is copied or imported deliberately.
 - Service deletion and scheduled-task events depend on the relevant Windows logs being emitted and enabled.
 - Network telemetry records connection metadata, not packet contents.
 - A restarted agent creates a new session; it does not yet automatically resume an older spool.
@@ -259,4 +269,4 @@ dotnet test -c Release
 
 ## Dependencies and licenses
 
-No third-party source is copied into this repository. Runtime dependencies are consumed as packages or optional subprocesses: FastAPI (MIT), Uvicorn (BSD-3-Clause), SQLAlchemy (MIT), Pydantic (MIT), python-evtx (Apache-2.0), python-multipart (Apache-2.0), Microsoft.Diagnostics.Tracing.TraceEvent (MIT), System.Diagnostics.EventLog (MIT), React (MIT), Vite (MIT), TypeScript (Apache-2.0), and lucide-react (ISC). Wireshark/tshark is used only by the optional PCAP adapter and is GPL-2.0-or-later.
+No third-party source is copied into this repository. Runtime dependencies are consumed as packages or optional subprocesses: FastAPI (MIT), Uvicorn (BSD-3-Clause), SQLAlchemy (MIT), Pydantic (MIT), python-evtx (Apache-2.0), python-multipart (Apache-2.0), optional yara-python (Apache-2.0), Microsoft.Diagnostics.Tracing.TraceEvent (MIT), System.Diagnostics.EventLog (MIT), React (MIT), Vite (MIT), TypeScript (Apache-2.0), and lucide-react (ISC). Wireshark/tshark is used only by the optional PCAP adapter and is GPL-2.0-or-later.

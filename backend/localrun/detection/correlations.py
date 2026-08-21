@@ -26,7 +26,7 @@ def _seconds(first: datetime, second: datetime) -> float:
     return (second - first).total_seconds()
 
 
-def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding]) -> tuple[list[Finding], list[BehaviorChain]]:
+def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding], root_pid: int | None = None) -> tuple[list[Finding], list[BehaviorChain]]:
     process_starts = [event for event in events if event.category == "process" and event.action == "create"]
     file_creates = defaultdict(list)
     file_renames = defaultdict(list)
@@ -79,15 +79,38 @@ def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding]) -> 
                 break
 
     all_findings = collapse_findings(atomic_findings + correlated)
-    chains = build_chains(events, all_findings)
+    chains = build_chains(events, all_findings, root_pid)
     return all_findings, chains
 
 
-def build_chains(events: list[NormalizedEvent], findings: list[Finding]) -> list[BehaviorChain]:
+def build_chains(events: list[NormalizedEvent], findings: list[Finding], root_pid: int | None = None) -> list[BehaviorChain]:
+    processes = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
+    parent_by_pid = {pid: event.process_ppid for pid, event in processes.items()}
+    meaningful_pids = {item.process_pid for item in findings if item.process_pid and item.score >= 10}
+
+    def descends_from(pid: int, ancestor: int) -> bool:
+        seen: set[int] = set()
+        while pid not in seen:
+            if pid == ancestor: return True
+            seen.add(pid)
+            parent = parent_by_pid.get(pid)
+            if not parent: return False
+            pid = parent
+        return False
+
+    def anchor(pid: int) -> int:
+        if root_pid and (descends_from(pid, root_pid) or descends_from(root_pid, pid)): return root_pid
+        seen: set[int] = set()
+        while pid not in seen:
+            seen.add(pid)
+            parent = parent_by_pid.get(pid)
+            if not parent or parent not in meaningful_pids: return pid
+            pid = parent
+        return pid
+
     by_pid: dict[int, list[Finding]] = defaultdict(list)
     for item in findings:
-        if item.process_pid: by_pid[item.process_pid].append(item)
-    processes = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
+        if item.process_pid: by_pid[anchor(item.process_pid)].append(item)
     chains: list[BehaviorChain] = []
     for pid, items in by_pid.items():
         meaningful = [item for item in items if item.score >= 10]
@@ -116,11 +139,17 @@ def build_chains(events: list[NormalizedEvent], findings: list[Finding]) -> list
             title = "Correlated suspicious behavior across telemetry categories"
         event_ids = sorted({event_id for item in meaningful for event_id in item.event_ids})
         started, ended = min(item.timestamp for item in meaningful), max(item.timestamp for item in meaningful)
-        process = processes.get(pid)
+        involved_pids = {item.process_pid for item in meaningful if item.process_pid}
+        ordered_processes = sorted(
+            (processes[value] for value in involved_pids if value in processes),
+            key=lambda event: event.timestamp,
+        )
+        process = processes.get(pid) or (ordered_processes[0] if ordered_processes else None)
         chains.append(BehaviorChain(
             chain_id=stable_id("chain", pid, *event_ids), score=score, severity=severity_for_score(score),
             title=title, description=f"{len(meaningful)} findings across {len(categories)} categories are associated with the same process.",
-            processes=[{"pid": pid, "name": process.process_name if process else meaningful[0].process_name, "path": process.process_path if process else None}],
+            processes=[{"pid": row.process_pid, "name": row.process_name, "path": row.process_path} for row in ordered_processes]
+            or [{"pid": pid, "name": process.process_name if process else meaningful[0].process_name, "path": process.process_path if process else None}],
             event_ids=event_ids, findings=[item.id for item in meaningful], started_at=started, ended_at=ended,
         ))
     return sorted(chains, key=lambda chain: (-chain.score, chain.started_at))

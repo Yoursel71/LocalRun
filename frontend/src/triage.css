@@ -408,3 +408,19 @@ nav button {
     grid-column: auto;
   }
 }
+.background-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+}
+.background-summary > div { display: flex; align-items: center; gap: 9px; }
+.background-summary span, .panel-note, .suppressed-reason { color: var(--muted); font-size: 11px; }
+.suppressed-reason { display: block; margin-top: 8px; }
+.primary-reasons { margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 11px; }
+.tree-filters { display: flex; gap: 5px; padding: 7px 9px; border-bottom: 1px solid var(--border); }
+.tree-filters button, .mark-sample { border: 1px solid var(--border); background: transparent; color: var(--muted); font: inherit; font-size: 9px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.tree-filters button.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
+.process-groups { padding: 8px 10px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 10px; }
+.process-groups > div { display: flex; justify-content: space-between; padding: 4px 0; }
+.mark-sample { align-self: center; margin-right: 5px; white-space: nowrap; }
