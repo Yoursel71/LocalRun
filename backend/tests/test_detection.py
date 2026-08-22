@@ -684,9 +684,12 @@ def test_zip_extraction_burst_does_not_elevate_verdict_without_corroboration():
 
 def test_high_entropy_rewrite_detected_from_real_sampled_files(tmp_path):
     pid = 1800
-    directories = [tmp_path / "docs", tmp_path / "pics", tmp_path / "desktop"]
+    # MASS_FILE_MODIFICATION only tracks writes inside recognized user-content
+    # directories (Documents/Desktop/Pictures/...), so the fixture must nest under one.
+    documents = tmp_path / "Documents"
+    directories = [documents / "docs", documents / "pics", documents / "desktop"]
     for directory in directories:
-        directory.mkdir()
+        directory.mkdir(parents=True)
     rows = [event(0, "process", "create", pid=pid, ppid=50, name="crypt.exe", path=r"C:\Users\analyst\AppData\Local\Temp\crypt.exe")]
     high_entropy_sample = bytes(range(256)) * 16
     for i in range(24):
@@ -717,3 +720,104 @@ def test_compound_sample_produces_multiple_independent_category_signals():
     categories = {item.category for item in result.category_signals}
     assert {"worm", "stealer"} <= categories
     assert len(result.category_signals) >= 2
+
+
+def test_chrome_own_store_access_without_exe_suffix_is_not_flagged():
+    """Real native-agent telemetry: process/create events resolve a clean filename
+    (chrome.exe) via the full image path, but file/registry/network events carry the
+    .NET TraceEvent library's raw ProcessName, which omits the extension (chrome).
+    The owning-browser suppression must not silently depend on which form it gets."""
+    rows = [
+        event(0, "process", "create", pid=4088, ppid=5220, name="chrome.exe", path=r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        event(1, "file", "open_sensitive", pid=4088, name="chrome", target=r"C:\Users\yrslfclone\AppData\Local\Google\Chrome\User Data\Default\Cookies"),
+        event(2, "file", "open_sensitive", pid=4088, name="chrome", target=r"C:\Users\yrslfclone\AppData\Local\Google\Chrome\User Data\Local State"),
+    ]
+    analysis_id = create_analysis("chrome-no-exe-suffix-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings} | {item.rule_id for item in result.suppressed_findings}
+    assert not any(rule_id.startswith("CRED_") for rule_id in rules)
+
+
+def test_chrome_cache_and_search_index_volume_does_not_fire_mass_modification():
+    """A real capture: Chrome's own cache/session churn and Windows Search's own
+    index writes are high-volume, multi-directory, and entirely inside each
+    application's own AppData footprint -- not the user-content folders ransomware
+    actually targets."""
+    rows = [event(0, "process", "create", pid=4088, ppid=5220, name="chrome", path=r"C:\Program Files\Google\Chrome\Application\chrome.exe")]
+    chrome_dirs = [
+        r"C:\Users\yrslfclone\AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data",
+        r"C:\Users\yrslfclone\AppData\Local\Google\Chrome\User Data\Default\Code Cache\js",
+        r"C:\Users\yrslfclone\AppData\Local\Google\Chrome\User Data\Default\Sessions",
+    ]
+    for i in range(24):
+        directory = chrome_dirs[i % 3]
+        rows.append(event(1 + i * 0.2, "file", "write", pid=4088, name="chrome", target=f"{directory}\\data_{i}"))
+    rows.append(event(0, "process", "create", pid=7292, ppid=988, name="SearchApp", path=r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe"))
+    search_dirs = [
+        r"C:\Users\yrslfclone\AppData\Local\Packages\Microsoft.Windows.Search_cw5n1h2txyewy\LocalState\ConstraintIndex\a",
+        r"C:\Users\yrslfclone\AppData\Local\Packages\Microsoft.Windows.Search_cw5n1h2txyewy\LocalState\ConstraintIndex\b",
+        r"C:\Users\yrslfclone\AppData\Local\Packages\Microsoft.Windows.Search_cw5n1h2txyewy\LocalState\Indexed",
+    ]
+    for i in range(24):
+        directory = search_dirs[i % 3]
+        rows.append(event(1 + i * 0.2, "file", "write", pid=7292, name="SearchApp", target=f"{directory}\\entry_{i}.txt"))
+    analysis_id = create_analysis("appdata-volume-noise-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings}
+    assert "MASS_FILE_MODIFICATION" not in rules
+
+
+def test_installed_readme_is_not_flagged_as_ransom_note():
+    rows = [
+        event(0, "process", "create", pid=3444, ppid=50, name="winrar-x64-723tr", path=r"C:\Users\analyst\Downloads\winrar-x64-723tr.exe"),
+        event(1, "file", "create", pid=3444, name="winrar-x64-723tr", target=r"C:\Program Files\WinRAR\ReadMe.txt"),
+    ]
+    analysis_id = create_analysis("installed-readme-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings}
+    assert "RANSOM_NOTE_DROPPED" not in rules
+
+
+def test_ransom_note_in_desktop_is_still_flagged():
+    rows = [
+        event(0, "process", "create", pid=2200, ppid=50, name="crypt.exe", path=r"C:\Users\analyst\AppData\Local\Temp\crypt.exe"),
+        event(1, "file", "create", pid=2200, name="crypt.exe", target=r"C:\Users\analyst\Desktop\HOW_TO_RECOVER_FILES.txt"),
+    ]
+    analysis_id = create_analysis("ransom-note-desktop-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings}
+    assert "RANSOM_NOTE_DROPPED" in rules
+
+
+def test_webview2_own_profile_access_and_bundled_readme_are_not_flagged():
+    """msedgewebview2 is Edge's engine embedded into other apps (e.g. WinRAR's UI);
+    it owns its EBWebView profile, and Chromium profile directories ship a bare,
+    extension-less README of their own -- neither is credential theft or a note."""
+    rows = [
+        event(0, "process", "create", pid=4516, ppid=50, name="msedgewebview2", path=r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe"),
+        event(1, "file", "open_sensitive", pid=4516, name="msedgewebview2", target=r"C:\Users\analyst\AppData\Local\Temp\WinRAR.exe.WebView2\EBWebView\Local State"),
+        event(2, "file", "create", pid=4516, name="msedgewebview2", target=r"C:\Users\analyst\AppData\Local\Temp\WinRAR.exe.WebView2\EBWebView\Default\README"),
+    ]
+    analysis_id = create_analysis("webview2-own-profile-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings} | {item.rule_id for item in result.suppressed_findings}
+    assert not any(rule_id.startswith("CRED_") for rule_id in rules)
+    assert "RANSOM_NOTE_DROPPED" not in rules
+
+
+def test_system_pid4_credential_store_access_is_not_flagged():
+    """Windows' Cache Manager can attribute memory-mapped/lazy-writer I/O on a file
+    to the kernel System process rather than the app that owns the mapping."""
+    rows = [
+        event(0, "file", "open_sensitive", pid=4, name="System", target=r"C:\Users\analyst\AppData\Local\Google\Chrome\User Data\Local State"),
+    ]
+    analysis_id = create_analysis("system-pid4-cred-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    rules = {item.rule_id for item in result.findings} | {item.rule_id for item in result.suppressed_findings}
+    assert not any(rule_id.startswith("CRED_") for rule_id in rules)

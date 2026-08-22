@@ -43,14 +43,17 @@ COMMON_PORTS = {53, 80, 123, 443, 445, 587, 993, 995, 3389}
 # Browser families for credential/cookie-store detection. Grouped by family (not
 # vendor) because CRED_MULTI_BROWSER_ENUM cares about a process touching more than
 # one *engine's* store, which is what automated stealer enumeration actually does.
+# Process names are stored WITHOUT ".exe" -- see _strip_exe().
 BROWSER_STORE_FAMILIES: dict[str, dict[str, Any]] = {
     "chromium": {
-        "processes": {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe"},
-        "path_fragments": ("\\user data\\",),
+        # msedgewebview2 is Edge's own engine embedded into other apps (e.g. WinRAR's
+        # UI); it owns its EBWebView profile the same way chrome.exe owns User Data.
+        "processes": {"chrome", "msedge", "msedgewebview2", "brave", "opera"},
+        "path_fragments": ("\\user data\\", "\\ebwebview\\"),
         "files": {"login data", "login data for account", "cookies", "local state", "web data"},
     },
     "firefox": {
-        "processes": {"firefox.exe"},
+        "processes": {"firefox"},
         "path_fragments": ("\\mozilla\\firefox\\",),
         "files": {"key4.db", "logins.json", "key3.db", "signons.sqlite"},
     },
@@ -59,19 +62,33 @@ BROWSER_STORE_FAMILIES: dict[str, dict[str, Any]] = {
 # of the user. Deliberately a small explicit list, not a trust-score cutoff -- the
 # entire point of CRED_BROWSER_STORE_ACCESS is to catch processes a score alone would
 # not flag, so scoring cannot also be what exempts them.
-CRED_ACCESS_ALLOWLIST = {"searchindexer.exe", "searchprotocolhost.exe"}
+# "system" (PID 4) is included because Windows' Cache Manager can attribute
+# memory-mapped/lazy-writer I/O on a file to the kernel System process rather than
+# the application that actually owns the mapping -- a telemetry artifact, not a
+# real "the kernel is stealing credentials" story.
+CRED_ACCESS_ALLOWLIST = {"searchindexer", "searchprotocolhost", "system"}
 DPAPI_MASTERKEY_FILES = {"local state", "key4.db"}
 
 # AV/EDR processes legitimately open handles to arbitrary other processes constantly
 # (real-time scanning, behavior monitoring); Sysmon injection events from these are
 # background noise, not a finding.
-AV_EDR_PROCESSES = {"msmpeng.exe", "nissrv.exe", "mssense.exe", "securityhealthservice.exe", "sysmon.exe", "sysmon64.exe"}
+AV_EDR_PROCESSES = {"msmpeng", "nissrv", "mssense", "securityhealthservice", "sysmon", "sysmon64"}
 PROCESS_VM_READ = 0x0010
 
 
+def _strip_exe(name: str) -> str:
+    """Process names are inconsistent across event sources: process/create events
+    resolve a clean filename from the full image path (chrome.exe), but the .NET
+    TraceEvent library's ProcessName on file/registry/network events omits the
+    extension (chrome). Every process-identity comparison in this module normalizes
+    through this so it doesn't silently miss half of live telemetry."""
+    return name[:-4] if name.endswith(".exe") else name
+
+
 def _browser_family_for_process(name: str) -> str | None:
+    stripped = _strip_exe(name)
     for family, info in BROWSER_STORE_FAMILIES.items():
-        if name in info["processes"]:
+        if stripped in info["processes"]:
             return family
     return None
 
@@ -207,6 +224,19 @@ def _is_user_writable(path: str) -> bool:
     return _is_temp(path) or _is_appdata(path) or "\\users\\public\\" in path or "\\downloads\\" in path or "\\desktop\\" in path
 
 
+# Real anti-ransomware heuristics (Controlled Folder Access, CryptoDrop, RWGuard)
+# scope volume-based detection to a bounded set of user-content folders, not the
+# whole filesystem, precisely because ordinary application housekeeping (browser
+# cache, search index, Windows Update staging) constantly writes many files across
+# many of ITS OWN directories -- that volume is not evidence of anything. Ransomware
+# targets files it doesn't own, which live here.
+USER_CONTENT_DIRECTORIES = ("\\documents\\", "\\desktop\\", "\\pictures\\", "\\videos\\", "\\music\\", "\\downloads\\", "\\users\\public\\")
+
+
+def _is_user_content_path(path: str) -> bool:
+    return any(fragment in path for fragment in USER_CONTENT_DIRECTORIES)
+
+
 def _extension(path: str) -> str:
     try:
         return PureWindowsPath(path).suffix.lower()
@@ -248,6 +278,11 @@ HIGH_ENTROPY_THRESHOLD = 7.5
 HIGH_ENTROPY_MIN_READABLE_FILES = 3
 HIGH_ENTROPY_MIN_RATIO = 0.6
 RANSOM_NOTE_PATTERN = re.compile(r"(?i)(read[_\-]?me|decrypt|how[_\-]?to[_\-]?(recover|restore|decrypt))")
+# A ransom note is useless to the attacker unless the victim can double-click and
+# read it, so real notes are always one of these. This also excludes the bare,
+# extension-less "README" file Chromium-based profile directories ship as their own
+# "this folder is managed by the browser" notice.
+RANSOM_NOTE_EXTENSIONS = {".txt", ".html", ".htm", ".hta", ".rtf"}
 
 
 def _mass_modification_candidate(rows: list[NormalizedEvent]) -> tuple[NormalizedEvent, list[NormalizedEvent]] | None:
@@ -421,9 +456,9 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             findings.append(finding(SPECS["SELF_REPLICATION"], event, evidence={"path": event.target, "sha256": event.sha256}))
         if event.category == "file" and event.action == "create" and PureWindowsPath(path).name == "autorun.inf" and re.match(r"^[a-z]:\\autorun\.inf$", path):
             findings.append(finding(SPECS["AUTORUN_INF_DROP"], event, evidence={"path": event.target}))
-        if event.category == "file" and event.action == "create" and event.target and RANSOM_NOTE_PATTERN.search(PureWindowsPath(event.target).name):
+        if event.category == "file" and event.action == "create" and event.target and _extension(path) in RANSOM_NOTE_EXTENSIONS and RANSOM_NOTE_PATTERN.search(PureWindowsPath(event.target).name) and (_is_user_content_path(path) or _is_user_writable(path)):
             findings.append(finding(SPECS["RANSOM_NOTE_DROPPED"], event, evidence={"path": event.target}))
-        if event.category == "file" and event.action in {"write", "rename"} and event.process_pid:
+        if event.category == "file" and event.action in {"write", "rename"} and event.process_pid and _is_user_content_path(path):
             file_writes_by_pid.setdefault(event.process_pid, []).append(event)
         if event.category == "process" and event.action == "create":
             if _is_temp(path): findings.append(finding(SPECS["PROC_TEMP_EXEC"], event, evidence={"path": event.process_path}))
@@ -503,7 +538,7 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             accessing_family = _browser_family_for_process(name)
             if accessing_family and accessing_family == target_family:
                 pass  # the owning browser reading its own store is never a finding
-            elif name in CRED_ACCESS_ALLOWLIST:
+            elif _strip_exe(name) in CRED_ACCESS_ALLOWLIST:
                 pass  # explicit allow-list of sync/profile-migration helpers
             else:
                 spec = SPECS["CRED_DPAPI_MASTERKEY_ACCESS"] if filename in DPAPI_MASTERKEY_FILES else SPECS["CRED_BROWSER_STORE_ACCESS"]
@@ -512,7 +547,7 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
                     cred_events_by_pid.setdefault(event.process_pid, []).append(event)
                     if target_family: cred_families_by_pid.setdefault(event.process_pid, set()).add(target_family)
         elif event.category == "injection":
-            if name in AV_EDR_PROCESSES:
+            if _strip_exe(name) in AV_EDR_PROCESSES:
                 pass  # AV/EDR legitimately opens handles to other processes constantly
             else:
                 detail = _injection_detail(event)
