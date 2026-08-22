@@ -13,6 +13,7 @@ export type View =
   | "overview"
   | "suspicious"
   | "process"
+  | "commands"
   | "file"
   | "registry"
   | "persistence"

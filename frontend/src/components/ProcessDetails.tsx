@@ -29,7 +29,7 @@ const TABS = [
   "Registry",
   "Persistence",
   "Network",
-  "Children",
+  "Commands",
   "Modules",
   "Findings",
   "Timeline",
@@ -123,7 +123,7 @@ export default function ProcessDetailsPanel({
     Registry: data ? data.registry.length : null,
     Persistence: data ? data.persistence.length : null,
     Network: data ? data.dns.length + data.connections.length : null,
-    Children: profile.children.length,
+    Commands: profile.children.length,
     Modules: data ? data.modules.length : null,
     Findings: processFindings.length,
     Timeline: data ? data.timeline.length : null,
@@ -426,34 +426,52 @@ export default function ProcessDetailsPanel({
           </div>
         )}
 
-        {tab === "Children" && (
+        {tab === "Commands" && (
           <div className="pd-table">
-            {profile.children.map((pid) => {
-              const child = profileMap.get(pid);
-              return (
-                <button
-                  className="pd-row pd-row-click"
-                  key={pid}
-                  onClick={() => onSelectPid(pid)}
-                >
+            {profile.children
+              .map((pid) => ({ pid, child: profileMap.get(pid) }))
+              .sort((a, b) =>
+                (a.child?.start_time || "").localeCompare(b.child?.start_time || ""),
+              )
+              .map(({ pid, child }) => (
+                <div className="pd-row pd-cmd-row" key={pid}>
                   <span className="pd-ops">
                     {child && (child.verdict !== "none" || child.score >= 20) ? (
                       <VerdictBadge verdict={child.verdict} score={child.score} />
                     ) : (
-                      <b className="op-modify">child</b>
+                      <b className="op-modify">exec</b>
                     )}
                   </span>
                   <div className="pd-row-main">
-                    <code>
+                    <button
+                      className="pd-row-click pd-cmd-name"
+                      onClick={() => onSelectPid(pid)}
+                    >
                       {child?.name || "unknown"} (PID {pid})
+                      {child?.start_time ? (
+                        <small> · {formatTime(child.start_time)}</small>
+                      ) : null}
+                    </button>
+                    <code className="pd-cmd-line">
+                      {child?.command_line || child?.image_path || "No command line recorded"}
                     </code>
-                    <small>{child?.command_line || child?.image_path || ""}</small>
+                    {!!child?.tags.length && (
+                      <span className="tag-strip">
+                        {child.tags.map((tag) => (
+                          <b key={tag}>{tag}</b>
+                        ))}
+                      </span>
+                    )}
                   </div>
-                </button>
-              );
-            })}
+                  {child?.command_line && (
+                    <CopyButton value={child.command_line} label="command line" />
+                  )}
+                </div>
+              ))}
             {!profile.children.length && (
-              <div className="empty small">No observed child processes.</div>
+              <div className="empty small">
+                No observed child processes — this process executed no commands.
+              </div>
             )}
           </div>
         )}

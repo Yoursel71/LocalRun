@@ -666,3 +666,16 @@ nav button {
   .ioc-explorer-head span:last-child, .ioc-explorer-row .ioc-seen { display: none; }
   .swimlane { grid-template-columns: 150px 1fr; }
 }
+
+/* Command executions panel */
+.panel-actions { display: flex; align-items: center; gap: 7px; }
+.cmd-filter { height: 27px; width: 190px; padding: 0 9px; border: 1px solid #232b32; border-radius: 5px; background: #0a0d10; color: #b9c3ce; font: 400 9px var(--mono); outline: 0; }
+.cmd-filter:focus { border-color: #326050; }
+.cmd-filter::placeholder { color: #4b545f; }
+.ghost-btn { height: 27px; padding: 0 9px; border: 1px solid #232b32; border-radius: 5px; background: transparent; color: #78838f; font: 600 9px var(--mono); white-space: nowrap; }
+.ghost-btn:hover { color: #c8d0d9; border-color: #2f3941; }
+.pd-cmd-row { align-items: start; }
+.pd-cmd-name { border: 0; background: transparent; padding: 0; text-align: left; color: #dce2e9; font-size: 10px; font-weight: 600; }
+.pd-cmd-name:hover { color: #6adbb6; }
+.pd-cmd-name small { color: #64707c; font: 400 8px var(--mono); }
+.pd-cmd-line { display: block; padding: 6px 8px; border: 1px solid #232b32; border-radius: 5px; background: #0a0d10; color: #b9c3ce; font: 400 9px/1.5 var(--mono); overflow-wrap: anywhere; max-height: 64px; overflow: auto; }

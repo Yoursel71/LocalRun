@@ -66,6 +66,7 @@ import {
 import ProcessTreePanel from "./components/ProcessTree";
 import ProcessDetailsPanel from "./components/ProcessDetails";
 import {
+  CommandExecutionsPanel,
   GroupedFilePanel,
   GroupedRegistryPanel,
   NetworkByProcessPanel,
@@ -89,6 +90,7 @@ const nav: {
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "suspicious", label: "Suspicious", icon: ShieldAlert },
   { id: "process", label: "Processes", icon: GitBranch, category: "process" },
+  { id: "commands", label: "Commands", icon: TerminalSquare, category: "process" },
   { id: "file", label: "Files", icon: FolderOpen, category: "file" },
   { id: "registry", label: "Registry", icon: FileCode2, category: "registry" },
   {
@@ -545,6 +547,21 @@ export default function App() {
         </>
       );
     }
+    if (view === "commands")
+      return (
+        <>
+          <CommandExecutionsPanel profiles={profiles} onSelect={openProcess} />
+          <EventTable
+            events={visible}
+            loading={loading}
+            title="Raw process events"
+            sources={sources}
+            source={source}
+            setSource={setSource}
+            onSelect={setSelectedEvent}
+          />
+        </>
+      );
     if (view === "file")
       return (
         <>

@@ -1,10 +1,11 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   FolderOpen,
   FileCode2,
   Globe2,
   Network,
   ShieldAlert,
+  TerminalSquare,
 } from "lucide-react";
 import type {
   Event,
@@ -131,6 +132,117 @@ export function SuspiciousProcesses({
         <div className="empty">
           No process currently scores as suspicious. Review findings and raw
           telemetry before concluding the sample is safe.
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands view: every command line executed, chronological.          */
+/* ------------------------------------------------------------------ */
+
+const INTERESTING_CLASSES = new Set(["sample", "suspicious", "active"]);
+
+export function CommandExecutionsPanel({
+  profiles,
+  onSelect,
+}: {
+  profiles: ProcessProfileSummary[];
+  onSelect: (pid: number) => void;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const [filter, setFilter] = useState("");
+
+  const byPid = useMemo(
+    () => new Map(profiles.map((item) => [item.pid, item])),
+    [profiles],
+  );
+  const rows = useMemo(() => {
+    const needle = filter.trim().toLowerCase();
+    return profiles
+      .filter((item) => item.command_line)
+      .filter((item) => {
+        if (!showAll) {
+          const parent = item.ppid ? byPid.get(item.ppid) : undefined;
+          const interesting =
+            INTERESTING_CLASSES.has(item.display_class) ||
+            item.sample_tree ||
+            item.tags.length > 0 ||
+            item.interpreter ||
+            !!parent?.interpreter;
+          if (!interesting) return false;
+        }
+        if (!needle) return true;
+        return `${item.name || ""} ${item.command_line || ""} ${item.parent_name || ""}`
+          .toLowerCase()
+          .includes(needle);
+      })
+      .sort((a, b) => {
+        const left = a.start_time || a.first_activity || "";
+        const right = b.start_time || b.first_activity || "";
+        if (left && right) return left.localeCompare(right);
+        return left ? -1 : right ? 1 : a.pid - b.pid;
+      });
+  }, [profiles, byPid, showAll, filter]);
+  const hidden = profiles.filter((item) => item.command_line).length - rows.length;
+
+  return (
+    <div className="panel finding-panel">
+      <div className="panel-title">
+        <div>
+          <TerminalSquare size={16} />
+          <strong>Command executions</strong>
+          <span>{rows.length}</span>
+        </div>
+        <div className="panel-actions">
+          <input
+            className="cmd-filter"
+            placeholder="Filter commands…"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+          <button className="ghost-btn" onClick={() => setShowAll((value) => !value)}>
+            {showAll
+              ? "Hide OS background"
+              : `Show all${!filter && hidden > 0 ? ` (+${hidden})` : ""}`}
+          </button>
+        </div>
+      </div>
+      {rows.map((profile) => (
+        <article className="suspect-card" key={profile.pid}>
+          <div className="suspect-head">
+            {(profile.verdict !== "none" && profile.verdict !== "clean") ||
+            profile.score >= 20 ? (
+              <VerdictBadge verdict={profile.verdict} score={profile.score} />
+            ) : null}
+            <button className="suspect-name" onClick={() => onSelect(profile.pid)}>
+              {profile.name || `PID ${profile.pid}`}
+              <small>
+                PID {profile.pid}
+                {profile.parent_name ? ` · launched by ${profile.parent_name}` : ""}
+                {profile.start_time ? ` · ${formatTime(profile.start_time)}` : ""}
+              </small>
+            </button>
+          </div>
+          <div className="suspect-cmd">
+            <code>{profile.command_line}</code>
+            <CopyButton value={profile.command_line || ""} label="command line" />
+          </div>
+          {!!profile.tags.length && (
+            <span className="tag-strip">
+              {profile.tags.map((tag) => (
+                <b key={tag}>{tag}</b>
+              ))}
+            </span>
+          )}
+        </article>
+      ))}
+      {!rows.length && (
+        <div className="empty">
+          {filter
+            ? "No command line matches the filter."
+            : "No command executions recorded in the sample tree yet. Use “Show all” to include OS background processes."}
         </div>
       )}
     </div>
