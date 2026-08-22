@@ -374,6 +374,21 @@ def test_pathless_os_boot_chain_is_not_flagged_as_masquerade():
     assert all(profile.display_class in {"trusted", "background"} for profile in result.process_profiles)
 
 
+def test_systemapps_packaged_binary_is_not_masqueraded():
+    """SearchApp.exe et al. live under Windows\\SystemApps -- a TrustedInstaller-
+    protected OS directory, not a masquerade location."""
+    rows = [
+        event(0, "process", "create", pid=7292, ppid=988, name="searchapp.exe", path=r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe", target=r'"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe" -ServerName:CortanaUI.AppX8z9r6jm96hw4bsbneegw0kyxx296wr9t.mca'),
+    ]
+    analysis_id = create_analysis("systemapps-searchapp-fixture", rows)
+    with SessionLocal() as db:
+        result = analyze(db, analysis_id)
+    assert not any(item.rule_id == "SYSTEM_NAME_MASQUERADE" for item in result.findings)
+    risk = next(item for item in result.process_risks if item.process_pid == 7292)
+    assert "system_looking_filename_outside_windows" not in risk.suspicious_context
+    assert risk.score < 20
+
+
 def test_pathless_masquerade_still_caught_when_location_is_known():
     """A real dropped svchost.exe with a directory is still high signal."""
     rows = [

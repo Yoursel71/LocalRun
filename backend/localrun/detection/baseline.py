@@ -68,8 +68,12 @@ def is_user_writable(path: str | None) -> bool:
 
 
 def is_protected_windows_path(path: str | None) -> bool:
+    # SystemApps hosts Windows' own built-in packaged UI components (Search, Cortana,
+    # the immersive control panel, ...) -- TrustedInstaller-protected like System32,
+    # not a third-party/Store app location. Missing it here misreads SearchApp.exe's
+    # normal home as a masquerade.
     value = (path or "").replace("/", "\\").lower()
-    return bool(re.match(r"^[a-z]:\\windows\\(?:system32|syswow64|winsxs)\\", value))
+    return bool(re.match(r"^[a-z]:\\windows\\(?:system32|syswow64|winsxs|systemapps)\\", value))
 
 
 # A few genuine Windows binaries live directly in C:\Windows\ rather than System32.
