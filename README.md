@@ -4,6 +4,17 @@ LocalRun is a self-contained, local Windows sandbox telemetry platform. A native
 
 LocalRun is defensive analysis software. It does not execute samples, create payloads, evade analysis, or add persistence. The analyst remains responsible for starting and controlling software inside the isolated VM.
 
+## Scope
+
+LocalRun is a solid self-hosted sandbox for the common commodity-malware categories: credential/cookie stealers, ransomware, worms, basic RATs, and trojan downloaders. It is a single-operator, single-VM tool by design, and it deliberately does not attempt several things a commercial sandbox like ANY.RUN invests in:
+
+- **Scale.** No thousands of concurrent analyses, no fleet of pre-built VM images.
+- **Anti-evasion engineering.** LocalRun runs on real hardware, which sidesteps some sandbox-detection tricks, but there is no dedicated, ongoing effort here to counter sandbox-aware malware that goes dormant when it suspects analysis. That is a permanent, team-sized investment, not a feature.
+- **Malware family / config-extractor intelligence.** Detection output is behavioral categories (`rat`, `stealer`, `ransomware`, `worm`, `trojan_downloader`), not family attribution (e.g. "this is RedLine v1.3"). There is no database of prior samples behind it.
+- **Interactive live VM access, TLS decrypt, or memory dump download.** Possible future work; not implemented today.
+
+Process-injection and keylogging/screen-capture visibility is a real architectural ceiling, not a missing rule: the native ETW pipeline cannot see it without a Microsoft-signed ELAM driver relationship, and this project will not implement or document a way around that check — the same techniques used to bypass it are what real malware uses to blind EDR. The closest native equivalent is importing a Sysmon capture, which surfaces `CreateRemoteThread`/`ProcessAccess`/`ProcessTampering` events as an `injection` telemetry category; it depends on the analyst running Sysmon in the guest and importing the resulting `.evtx`, and is not part of native agent capture.
+
 ## Architecture
 
 ```text
@@ -28,7 +39,7 @@ Procmon, Autoruns, Regshot, Sysmon, FakeNet-NG, Wireshark, and tshark are not re
 | Area | Collection | Current events |
 | --- | --- | --- |
 | Processes | Kernel ETW | Create, terminate, PID/PPID, image path, command line |
-| Files | Kernel ETW | Create, write, rename, delete |
+| Files | Kernel ETW | Create, write, rename, delete; opens of known browser credential/cookie store filenames are captured as `open_sensitive` even though they are not creates |
 | Executable files | ETW + SHA-256 + Authenticode | Best-effort hashing, signature, publisher, and version metadata with path/time caching |
 | Registry | Kernel ETW | Key/value create, modify, delete; KCB/open/query lifecycle noise is not buffered |
 | Persistence | Registry classification | Specific Run/RunOnce, Winlogon, service image/ServiceDll, IFEO debugger, AppInit DLL, and shell-command values |
@@ -37,6 +48,7 @@ Procmon, Autoruns, Regshot, Sysmon, FakeNet-NG, Wireshark, and tshark are not re
 | Network | Kernel ETW | TCP/UDP connect, send, receive, local/remote endpoints |
 | DNS | DNS Client ETW | Query names |
 | Images/DLLs | Kernel ETW | Image loads where available |
+| Process injection | Sysmon import only | `CreateRemoteThread`, `ProcessAccess`, `ProcessTampering` (Sysmon event IDs 8/10/25) as an `injection` category; requires importing a Sysmon `.evtx` from the guest, not part of native agent capture |
 
 Every native event includes an event ID, session ID, UTC timestamp, category, action, relevant process and target fields, and structured metadata.
 
@@ -61,6 +73,8 @@ Process risk scores use capped, diminishing weights rather than unlimited point 
 | 80–100 | Malicious-like behavior |
 
 A finding or score is an investigation aid, not automatic proof of malware. Every result retains rule IDs, reasons, timestamps, targets, related raw event IDs, and evidence.
+
+Beyond the general-purpose rules above, LocalRun detects several specific behavior families, each with its own false-positive regression fixture: browser credential/cookie theft (T1555.003/T1539 -- non-owning process access to a browser's Login Data/Cookies/DPAPI master key, multi-browser enumeration, and access-then-egress); RAT-style command-and-control (a network-connected process spawning a shell, recurring receive-then-spawn patterns, and low-confidence regular beacon intervals); worm/self-replication (a file matching the sample's own hash written elsewhere, removable-drive or network-share writes, `autorun.inf` drops, and modification of a pre-existing executable); and ransomware (a high-volume, multi-directory rewrite burst, renaming many files to one new extension, high-entropy rewritten content, and ransom-note filenames -- corroboration is required before elevation, so an ordinary zip extraction or install does not read as ransomware). These roll up into independent `category_signals` (`rat`, `worm`, `ransomware`, `stealer`, `trojan_downloader`) with their own 0-100 confidence, never a single "is malware" flag -- real samples commonly trigger more than one category at once.
 
 ## Process-centric investigation model
 

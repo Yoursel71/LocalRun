@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ..models import NormalizedEvent
 from .baseline import ProcessTrust, is_runtime_dll
+from .beaconing import detect_beacon_candidates
 from .models import Finding, Severity
 
 
@@ -36,6 +39,78 @@ HIGH_INTEREST_EXTENSIONS = {".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs", ".js
 EXECUTABLE_EXTENSIONS = {".exe", ".dll", ".scr"}
 SCRIPT_EXTENSIONS = {".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta"}
 COMMON_PORTS = {53, 80, 123, 443, 445, 587, 993, 995, 3389}
+
+# Browser families for credential/cookie-store detection. Grouped by family (not
+# vendor) because CRED_MULTI_BROWSER_ENUM cares about a process touching more than
+# one *engine's* store, which is what automated stealer enumeration actually does.
+BROWSER_STORE_FAMILIES: dict[str, dict[str, Any]] = {
+    "chromium": {
+        "processes": {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe"},
+        "path_fragments": ("\\user data\\",),
+        "files": {"login data", "login data for account", "cookies", "local state", "web data"},
+    },
+    "firefox": {
+        "processes": {"firefox.exe"},
+        "path_fragments": ("\\mozilla\\firefox\\",),
+        "files": {"key4.db", "logins.json", "key3.db", "signons.sqlite"},
+    },
+}
+# Sync/profile-migration helpers that legitimately open browser store files on behalf
+# of the user. Deliberately a small explicit list, not a trust-score cutoff -- the
+# entire point of CRED_BROWSER_STORE_ACCESS is to catch processes a score alone would
+# not flag, so scoring cannot also be what exempts them.
+CRED_ACCESS_ALLOWLIST = {"searchindexer.exe", "searchprotocolhost.exe"}
+DPAPI_MASTERKEY_FILES = {"local state", "key4.db"}
+
+# AV/EDR processes legitimately open handles to arbitrary other processes constantly
+# (real-time scanning, behavior monitoring); Sysmon injection events from these are
+# background noise, not a finding.
+AV_EDR_PROCESSES = {"msmpeng.exe", "nissrv.exe", "mssense.exe", "securityhealthservice.exe", "sysmon.exe", "sysmon64.exe"}
+PROCESS_VM_READ = 0x0010
+
+
+def _browser_family_for_process(name: str) -> str | None:
+    for family, info in BROWSER_STORE_FAMILIES.items():
+        if name in info["processes"]:
+            return family
+    return None
+
+
+def _browser_family_for_target(path: str, filename: str) -> str | None:
+    lowered = path.lower()
+    for family, info in BROWSER_STORE_FAMILIES.items():
+        if any(fragment in lowered for fragment in info["path_fragments"]):
+            return family
+    # ETW sometimes reports only a file name with no directory. A missing directory
+    # is absent evidence, not evidence of an unexpected owner -- fall back to the
+    # filename's family so a path-less Cookies open by Chrome is still recognized
+    # as Chrome's own store rather than flagged as cross-process access.
+    for family, info in BROWSER_STORE_FAMILIES.items():
+        if filename in info["files"]:
+            return family
+    return None
+
+
+def _injection_detail(event: NormalizedEvent) -> dict[str, Any]:
+    try:
+        value = json.loads(event.detail or "{}")
+        return value if isinstance(value, dict) else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def _is_high_risk_process_access(granted_access: str | None) -> bool:
+    """True when the access mask includes PROCESS_VM_READ, the right needed to read
+    another process's memory -- the bit credential dumping and injection recon need,
+    and one ordinary tools requesting PROCESS_QUERY_LIMITED_INFORMATION do not set."""
+    if not granted_access:
+        return False
+    try:
+        value = int(granted_access, 16) if str(granted_access).lower().startswith("0x") else int(granted_access)
+    except (TypeError, ValueError):
+        return False
+    return bool(value & PROCESS_VM_READ)
+
 
 def _spec(rule_id: str, title: str, description: str, severity: Severity, score: int, category: str) -> RuleSpec:
     return RuleSpec(rule_id, title, description, severity, score, category)
@@ -75,6 +150,23 @@ SPECS = {
     "FIRST_SEEN_DESTINATION": _spec("FIRST_SEEN_DESTINATION", "First-seen outbound destination", "This is the first connection from the process to the observed destination during the analysis.", "info", 3, "network"),
     "USER_WRITABLE_NETWORK": _spec("USER_WRITABLE_NETWORK", "User-writable executable made a network connection", "A process launched from Temp or AppData contacted a remote endpoint.", "high", 32, "network"),
     "REPEATED_DNS": _spec("REPEATED_DNS", "Repeated DNS activity", "A process issued many DNS queries in a short analysis window.", "low", 12, "dns"),
+    "CRED_BROWSER_STORE_ACCESS": _spec("CRED_BROWSER_STORE_ACCESS", "Browser credential/cookie store accessed", "A non-browser process opened a browser's saved credential or cookie store file.", "medium", 30, "credential_access"),
+    "CRED_DPAPI_MASTERKEY_ACCESS": _spec("CRED_DPAPI_MASTERKEY_ACCESS", "Browser DPAPI master key file accessed", "A non-browser process opened the file holding a browser's DPAPI-protected decryption key material.", "high", 38, "credential_access"),
+    "CRED_MULTI_BROWSER_ENUM": _spec("CRED_MULTI_BROWSER_ENUM", "Multiple browsers' credential stores accessed", "A single process accessed saved credential or cookie stores belonging to more than one browser family, consistent with automated credential-stealer enumeration.", "high", 52, "credential_access"),
+    "NETWORK_PROCESS_SHELL_CHILD": _spec("NETWORK_PROCESS_SHELL_CHILD", "Network-connected process spawned a shell", "A process with an active network connection, that is not a browser or Office application, created a command or script interpreter.", "high", 36, "process"),
+    "RECURRING_NETWORK_COMMAND_PATTERN": _spec("RECURRING_NETWORK_COMMAND_PATTERN", "Recurring network-triggered shell spawn", "Inbound network data was repeatedly followed by the same process spawning a shell, consistent with remote command-and-control.", "high", 40, "network"),
+    "REGULAR_BEACON_INTERVAL": _spec("REGULAR_BEACON_INTERVAL", "Regular network beacon interval", "A process connected to the same destination repeatedly at a strikingly regular interval. A sandbox run is too short to fully confirm beaconing; treat this as corroborating evidence only, never a standalone verdict driver.", "low", 10, "network"),
+    "SYSMON_REMOTE_THREAD": _spec("SYSMON_REMOTE_THREAD", "Remote thread created in another process", "A process created a thread inside a different process, a common process-injection technique. Requires an imported Sysmon capture (event ID 8).", "high", 50, "injection"),
+    "SYSMON_PROCESS_ACCESS_SENSITIVE": _spec("SYSMON_PROCESS_ACCESS_SENSITIVE", "High-risk handle opened to another process", "A process opened another process with memory-read access, consistent with credential dumping or injection reconnaissance. Requires an imported Sysmon capture (event ID 10).", "high", 52, "injection"),
+    "SELF_REPLICATION": _spec("SELF_REPLICATION", "Sample copied itself to a new location", "A file matching the analyzed sample's own SHA-256 hash was written to a different path, consistent with self-replicating malware.", "high", 55, "file"),
+    "REMOVABLE_DRIVE_WRITE": _spec("REMOVABLE_DRIVE_WRITE", "Executable written to a removable drive", "An executable was written to a drive letter never seen hosting an installed process during this analysis, consistent with spreading via removable media.", "high", 34, "file"),
+    "NETWORK_SHARE_SPREAD": _spec("NETWORK_SHARE_SPREAD", "Executable written to a network share", "An executable was written to a UNC network share path, consistent with spreading across a network.", "high", 34, "file"),
+    "AUTORUN_INF_DROP": _spec("AUTORUN_INF_DROP", "autorun.inf created at a drive root", "An autorun.inf file was created at a drive root, a classic mechanism for auto-launching from removable media.", "high", 32, "file"),
+    "EXISTING_EXECUTABLE_MODIFIED": _spec("EXISTING_EXECUTABLE_MODIFIED", "Pre-existing executable was modified", "A write was observed to an executable or DLL that was never created during this analysis, consistent with infecting a file already on disk.", "high", 36, "file"),
+    "MASS_FILE_MODIFICATION": _spec("MASS_FILE_MODIFICATION", "Mass file modification burst", "One process wrote or renamed many files across several directories within a short window, consistent with bulk file encryption.", "high", 50, "file"),
+    "EXTENSION_FUNNELING": _spec("EXTENSION_FUNNELING", "Many files renamed to one new extension", "Multiple distinct files were renamed to the same unusual extension within a short, high-volume rewrite window, consistent with ransomware appending a fixed extension to encrypted files.", "high", 55, "file"),
+    "HIGH_ENTROPY_REWRITE": _spec("HIGH_ENTROPY_REWRITE", "Recently written files show high entropy", "A sample of files rewritten during a mass-modification burst has near-random byte entropy, consistent with encryption. Corroborating only -- never a standalone trigger.", "medium", 20, "file"),
+    "RANSOM_NOTE_DROPPED": _spec("RANSOM_NOTE_DROPPED", "Ransom note filename dropped", "A file was created with a name commonly used for a ransom note.", "medium", 26, "file"),
 }
 
 
@@ -120,6 +212,105 @@ def _extension(path: str) -> str:
         return PureWindowsPath(path).suffix.lower()
     except (TypeError, ValueError):
         return ""
+
+
+def _drive_letter(path: str | None) -> str | None:
+    match = re.match(r"^([a-zA-Z]):\\", (path or "").strip())
+    return match.group(1).upper() if match else None
+
+
+def _is_unc_path(path: str | None) -> bool:
+    return (path or "").strip().replace("/", "\\").startswith("\\\\")
+
+
+def _directory(path: str | None) -> str:
+    try:
+        return str(PureWindowsPath(path or "").parent).lower()
+    except (TypeError, ValueError):
+        return ""
+
+
+# Ransomware heuristics, in the same "corroborate, don't guess" spirit as the rest of
+# this module: velocity alone (zip extraction, backups, installers, `git clean`) is
+# common and benign, so MASS_FILE_MODIFICATION requires both volume AND directory
+# spread, and EXTENSION_FUNNELING/HIGH_ENTROPY_REWRITE only run inside that window.
+MASS_MODIFICATION_THRESHOLD = 20
+MASS_MODIFICATION_WINDOW_SECONDS = 60
+MASS_MODIFICATION_MIN_DIRECTORIES = 3
+EXTENSION_FUNNEL_MIN_FILES = 3
+EXTENSION_FUNNEL_MIN_RATIO = 0.6
+# Extensions a legitimate bulk-write burst commonly produces on its own (temp files,
+# partial downloads, backups) -- excluded so they can never register as "funneling".
+EXTENSION_FUNNEL_COMMON_EXTENSIONS = {"", ".tmp", ".bak", ".old", ".new", ".part", ".crdownload", ".log"}
+HIGH_ENTROPY_SAMPLE_BYTES = 4096
+HIGH_ENTROPY_MAX_FILES_SAMPLED = 20
+HIGH_ENTROPY_THRESHOLD = 7.5
+HIGH_ENTROPY_MIN_READABLE_FILES = 3
+HIGH_ENTROPY_MIN_RATIO = 0.6
+RANSOM_NOTE_PATTERN = re.compile(r"(?i)(read[_\-]?me|decrypt|how[_\-]?to[_\-]?(recover|restore|decrypt))")
+
+
+def _mass_modification_candidate(rows: list[NormalizedEvent]) -> tuple[NormalizedEvent, list[NormalizedEvent]] | None:
+    """Smallest 60s-or-less window with >=20 write/rename events across >=3 directories."""
+    ordered = sorted(rows, key=lambda item: item.timestamp)
+    left = 0
+    for right in range(len(ordered)):
+        while (ordered[right].timestamp - ordered[left].timestamp).total_seconds() > MASS_MODIFICATION_WINDOW_SECONDS:
+            left += 1
+        window = ordered[left : right + 1]
+        if len(window) < MASS_MODIFICATION_THRESHOLD:
+            continue
+        directories = {_directory(row.target) for row in window if row.target}
+        if len({value for value in directories if value}) >= MASS_MODIFICATION_MIN_DIRECTORIES:
+            return ordered[right], window
+    return None
+
+
+def _extension_funnel_candidate(window: list[NormalizedEvent]) -> tuple[str, list[NormalizedEvent]] | None:
+    renames = [row for row in window if row.action == "rename" and row.target]
+    if len(renames) < EXTENSION_FUNNEL_MIN_FILES:
+        return None
+    by_extension: dict[str, list[NormalizedEvent]] = defaultdict(list)
+    for row in renames:
+        by_extension[_extension(row.target)].append(row)
+    extension, rows = max(by_extension.items(), key=lambda pair: len(pair[1]))
+    if extension in EXTENSION_FUNNEL_COMMON_EXTENSIONS:
+        return None
+    if len(rows) >= EXTENSION_FUNNEL_MIN_FILES and len(rows) / len(renames) >= EXTENSION_FUNNEL_MIN_RATIO:
+        return extension, rows
+    return None
+
+
+def _shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    length = len(data)
+    return -sum((count / length) * math.log2(count / length) for count in Counter(data).values())
+
+
+def _high_entropy_rewrite_candidate(window: list[NormalizedEvent]) -> dict[str, Any] | None:
+    """Best-effort: only samples paths readable from the backend host, same limitation
+    YARA scanning already has. An unreadable file is absent evidence, not negative."""
+    paths = list(dict.fromkeys(row.target for row in window if row.target))[:HIGH_ENTROPY_MAX_FILES_SAMPLED]
+    high_entropy = 0
+    readable = 0
+    for path in paths:
+        candidate = Path(path)
+        if not candidate.is_file():
+            continue
+        try:
+            with candidate.open("rb") as stream:
+                sample = stream.read(HIGH_ENTROPY_SAMPLE_BYTES)
+        except OSError:
+            continue
+        if not sample:
+            continue
+        readable += 1
+        if _shannon_entropy(sample) >= HIGH_ENTROPY_THRESHOLD:
+            high_entropy += 1
+    if readable < HIGH_ENTROPY_MIN_READABLE_FILES or high_entropy / readable < HIGH_ENTROPY_MIN_RATIO:
+        return None
+    return {"sampled_files": readable, "high_entropy_files": high_entropy}
 
 
 def _registry_value_name(event: NormalizedEvent) -> str | None:
@@ -198,16 +389,42 @@ def collapse_findings(findings: list[Finding]) -> list[Finding]:
     return sorted(collapsed, key=lambda item: (-item.score, item.timestamp, item.id))
 
 
-def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None) -> list[Finding]:
+def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None, root_process: dict[str, Any] | None = None) -> list[Finding]:
     findings: list[Finding] = []
     trust = trust or {}
     process_starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     dns_counts: dict[int, list[NormalizedEvent]] = {}
     destinations: set[tuple[int | None, str | None, int | None]] = set()
+    cred_events_by_pid: dict[int, list[NormalizedEvent]] = {}
+    cred_families_by_pid: dict[int, set[str]] = {}
+    networks_by_pid: dict[int, list[NormalizedEvent]] = {}
+    receives_by_pid: dict[int, list[NormalizedEvent]] = {}
+    shell_children_by_parent_pid: dict[int, list[NormalizedEvent]] = {}
+    file_writes_by_pid: dict[int, list[NormalizedEvent]] = {}
+    NETWORK_SHELLS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
+
+    created_paths = {_path(event) for event in events if event.category == "file" and event.action == "create"}
+    fixed_drives = {"C"} | {letter for letter in (_drive_letter(event.process_path) for event in process_starts.values()) if letter}
+    root_pid = root_process.get("pid") if root_process else None
+    root_path_lower = (root_process.get("path") or "").strip().lower() if root_process else ""
+    root_sha256 = None
+    if root_pid is not None:
+        root_sha256 = next((event.sha256 for event in events if event.category == "process" and event.action == "create" and event.process_pid == root_pid and event.sha256), None)
+        if not root_sha256:
+            root_sha256 = next((event.sha256 for event in events if event.category == "file" and event.sha256 and (event.target or "").strip().lower() == root_path_lower), None)
 
     for event in events:
         path, command = _path(event), _command(event)
         name = (event.process_name or "").lower()
+
+        if root_sha256 and event.category == "file" and event.action in {"create", "write"} and event.sha256 == root_sha256 and path != root_path_lower:
+            findings.append(finding(SPECS["SELF_REPLICATION"], event, evidence={"path": event.target, "sha256": event.sha256}))
+        if event.category == "file" and event.action == "create" and PureWindowsPath(path).name == "autorun.inf" and re.match(r"^[a-z]:\\autorun\.inf$", path):
+            findings.append(finding(SPECS["AUTORUN_INF_DROP"], event, evidence={"path": event.target}))
+        if event.category == "file" and event.action == "create" and event.target and RANSOM_NOTE_PATTERN.search(PureWindowsPath(event.target).name):
+            findings.append(finding(SPECS["RANSOM_NOTE_DROPPED"], event, evidence={"path": event.target}))
+        if event.category == "file" and event.action in {"write", "rename"} and event.process_pid:
+            file_writes_by_pid.setdefault(event.process_pid, []).append(event)
         if event.category == "process" and event.action == "create":
             if _is_temp(path): findings.append(finding(SPECS["PROC_TEMP_EXEC"], event, evidence={"path": event.process_path}))
             elif _is_appdata(path): findings.append(finding(SPECS["PROC_APPDATA_EXEC"], event, evidence={"path": event.process_path}))
@@ -255,6 +472,10 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
                 findings.append(finding(SPECS["BROWSER_SHELL_CHILD"], event, evidence={"parent_pid": event.process_ppid, "parent_name": parent_name}))
             if name in INTERACTIVE_TOOLS and parent_name in SERVICE_PARENTS:
                 findings.append(finding(SPECS["SERVICE_INTERACTIVE_CHILD"], event, evidence={"parent_pid": event.process_ppid, "parent_name": parent_name}))
+            if name in NETWORK_SHELLS and parent and parent.process_pid in networks_by_pid and parent_name not in BROWSERS and parent_name not in OFFICE:
+                findings.append(finding(SPECS["NETWORK_PROCESS_SHELL_CHILD"], event, evidence={"parent_pid": event.process_ppid, "parent_name": parent_name, "parent_connection_count": len(networks_by_pid[parent.process_pid])}))
+            if name in NETWORK_SHELLS and event.process_ppid:
+                shell_children_by_parent_pid.setdefault(event.process_ppid, []).append(event)
 
         elif event.category == "file" and event.action == "create" and _extension(path) in HIGH_INTEREST_EXTENSIONS:
             extension = _extension(path)
@@ -265,8 +486,40 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             elif _is_appdata(path): findings.append(finding(SPECS["FILE_APPDATA_DROP"], event, evidence={"path": event.target}))
             if _extension(path) in SCRIPT_EXTENSIONS: findings.append(finding(SPECS["SCRIPT_CREATED"], event, evidence={"path": event.target}))
             if _extension(path) in EXECUTABLE_EXTENSIONS and event.sha256: findings.append(finding(SPECS["NEW_EXEC_HASH"], event, evidence={"sha256": event.sha256}))
+            if extension in EXECUTABLE_EXTENSIONS:
+                if _is_unc_path(event.target):
+                    findings.append(finding(SPECS["NETWORK_SHARE_SPREAD"], event, evidence={"path": event.target}))
+                else:
+                    drive = _drive_letter(event.target)
+                    if drive and drive not in fixed_drives:
+                        findings.append(finding(SPECS["REMOVABLE_DRIVE_WRITE"], event, evidence={"path": event.target, "drive": drive}))
+        elif event.category == "file" and event.action == "write" and _extension(path) in EXECUTABLE_EXTENSIONS and path not in created_paths:
+            findings.append(finding(SPECS["EXISTING_EXECUTABLE_MODIFIED"], event, evidence={"path": event.target}))
         elif event.category == "file" and event.action == "hash" and event.sha256:
             findings.append(finding(SPECS["NEW_EXEC_HASH"], event, evidence={"sha256": event.sha256}))
+        elif event.category == "file" and event.action == "open_sensitive":
+            filename = PureWindowsPath(event.target or "").name.lower()
+            target_family = _browser_family_for_target(event.target or "", filename)
+            accessing_family = _browser_family_for_process(name)
+            if accessing_family and accessing_family == target_family:
+                pass  # the owning browser reading its own store is never a finding
+            elif name in CRED_ACCESS_ALLOWLIST:
+                pass  # explicit allow-list of sync/profile-migration helpers
+            else:
+                spec = SPECS["CRED_DPAPI_MASTERKEY_ACCESS"] if filename in DPAPI_MASTERKEY_FILES else SPECS["CRED_BROWSER_STORE_ACCESS"]
+                findings.append(finding(spec, event, evidence={"path": event.target, "accessing_process": event.process_name}))
+                if event.process_pid:
+                    cred_events_by_pid.setdefault(event.process_pid, []).append(event)
+                    if target_family: cred_families_by_pid.setdefault(event.process_pid, set()).add(target_family)
+        elif event.category == "injection":
+            if name in AV_EDR_PROCESSES:
+                pass  # AV/EDR legitimately opens handles to other processes constantly
+            else:
+                detail = _injection_detail(event)
+                if event.action == "remote_thread" and detail.get("target_pid") != event.process_pid:
+                    findings.append(finding(SPECS["SYSMON_REMOTE_THREAD"], event, evidence=detail))
+                elif event.action == "process_access" and _is_high_risk_process_access(detail.get("granted_access")):
+                    findings.append(finding(SPECS["SYSMON_PROCESS_ACCESS_SENSITIVE"], event, evidence=detail))
         elif event.category in {"registry", "persistence"} and event.action in {"create", "modify", "set", "enabled"}:
             if kind := persistence_kind(event.target or "", _registry_value_name(event)):
                 findings.append(finding(SPECS["REG_PERSISTENCE"], event, evidence={"classification": kind, "detail": event.detail}))
@@ -284,6 +537,9 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             process = process_starts.get(event.process_pid)
             if process and _is_user_writable(_path(process)):
                 findings.append(finding(SPECS["USER_WRITABLE_NETWORK"], event, target=f"{event.dst_ip}:{event.dst_port or ''}", evidence={"process_path": process.process_path}))
+            if event.process_pid:
+                networks_by_pid.setdefault(event.process_pid, []).append(event)
+                if event.action == "receive": receives_by_pid.setdefault(event.process_pid, []).append(event)
         elif event.category == "dns" or event.protocol == "dns" or event.action in {"dns_query", "query"}:
             if event.process_pid: dns_counts.setdefault(event.process_pid, []).append(event)
 
@@ -291,5 +547,50 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
         if len(queries) >= 12:
             event = queries[-1]
             findings.append(finding(SPECS["REPEATED_DNS"], event, evidence={"query_count": len(queries), "unique_domains": len({row.domain for row in queries if row.domain})}, event_ids=[row.id for row in queries[-20:]]))
+
+    for pid, families in cred_families_by_pid.items():
+        if len(families) >= 2:
+            accesses = cred_events_by_pid[pid]
+            event = accesses[-1]
+            findings.append(finding(SPECS["CRED_MULTI_BROWSER_ENUM"], event, evidence={"families": sorted(families), "access_count": len(accesses)}, event_ids=[row.id for row in accesses]))
+
+    for pid, receives in receives_by_pid.items():
+        children = shell_children_by_parent_pid.get(pid, [])
+        pattern_events: list[tuple[NormalizedEvent, NormalizedEvent]] = []
+        for child in children:
+            candidates = [row for row in receives if 0 <= (child.timestamp - row.timestamp).total_seconds() <= 30]
+            if candidates:
+                pattern_events.append((candidates[-1], child))
+        if len(pattern_events) >= 2:
+            anchor = pattern_events[-1][1]
+            event_ids = sorted({row.id for pair in pattern_events for row in pair})
+            findings.append(finding(SPECS["RECURRING_NETWORK_COMMAND_PATTERN"], anchor, evidence={"pattern_count": len(pattern_events)}, event_ids=event_ids))
+
+    events_by_id = {event.id: event for event in events}
+    for candidate in detect_beacon_candidates(events):
+        anchor = events_by_id[candidate.event_ids[-1]]
+        findings.append(finding(SPECS["REGULAR_BEACON_INTERVAL"], anchor, target=candidate.destination, evidence={
+            "observation_count": candidate.observation_count,
+            "mean_interval_seconds": candidate.mean_interval_seconds,
+            "coefficient_of_variation": candidate.coefficient_of_variation,
+        }, event_ids=candidate.event_ids))
+
+    for pid, rows in file_writes_by_pid.items():
+        candidate = _mass_modification_candidate(rows)
+        if not candidate:
+            continue
+        anchor, window = candidate
+        directories = {value for value in (_directory(row.target) for row in window) if value}
+        window_ids = [row.id for row in window]
+        findings.append(finding(SPECS["MASS_FILE_MODIFICATION"], anchor, evidence={"event_count": len(window), "directory_count": len(directories)}, event_ids=window_ids))
+
+        funnel = _extension_funnel_candidate(window)
+        if funnel:
+            extension, funneled_rows = funnel
+            findings.append(finding(SPECS["EXTENSION_FUNNELING"], anchor, target=extension, evidence={"new_extension": extension, "file_count": len(funneled_rows)}, event_ids=[row.id for row in funneled_rows]))
+
+        entropy = _high_entropy_rewrite_candidate(window)
+        if entropy:
+            findings.append(finding(SPECS["HIGH_ENTROPY_REWRITE"], anchor, evidence=entropy, event_ids=window_ids))
 
     return collapse_findings(findings)

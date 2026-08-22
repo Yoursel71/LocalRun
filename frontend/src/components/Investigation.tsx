@@ -382,6 +382,25 @@ export function SignaturePanel({
                       "Defensive YARA rule matched the artifact.",
                   )}
                 </p>
+                {!!match.meta.mitre && (
+                  <div className="tag-strip">
+                    {String(match.meta.mitre)
+                      .split(",")
+                      .map((technique) => technique.trim())
+                      .filter(Boolean)
+                      .map((technique) => (
+                        <a
+                          key={technique}
+                          className="mitre-chip"
+                          href={`https://attack.mitre.org/techniques/${technique.replace(".", "/")}/`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {technique}
+                        </a>
+                      ))}
+                  </div>
+                )}
                 <div className="finding-context">
                   {match.process_pid ? (
                     <button

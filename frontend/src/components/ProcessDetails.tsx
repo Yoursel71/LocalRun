@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   Activity,
   Cpu,
@@ -22,6 +22,87 @@ import {
   pathBadge,
   tones,
 } from "../ui";
+
+const RING_COLORS: Record<string, string> = {
+  malicious: "#e1584b",
+  suspicious: "#e5a94f",
+  clean: "#3bc89b",
+  none: "#42a6f5",
+};
+
+function ScoreGauge({
+  score,
+  verdict,
+}: {
+  score: number;
+  verdict: string;
+}) {
+  const color = RING_COLORS[verdict] || RING_COLORS.none;
+  return (
+    <div
+      className="pd-gauge"
+      style={
+        {
+          "--score": `${Math.min(100, Math.max(0, score)) * 3.6}deg`,
+          "--ring": color,
+        } as CSSProperties
+      }
+      title={`Process score ${score} / 100`}
+    >
+      <strong>{score}</strong>
+      <span>OUT OF 100</span>
+    </div>
+  );
+}
+
+const SIGNATURE_BUCKETS: {
+  key: string;
+  label: string;
+  severities: Set<string>;
+}[] = [
+  { key: "danger", label: "Danger", severities: new Set(["critical", "high"]) },
+  { key: "warning", label: "Warning", severities: new Set(["medium", "low"]) },
+  { key: "info", label: "Info", severities: new Set(["info"]) },
+];
+
+function SignatureSections({ profile }: { profile: ProcessProfileSummary }) {
+  if (!profile.signatures?.length) return null;
+  return (
+    <div className="pd-signatures">
+      {SIGNATURE_BUCKETS.map((bucket) => {
+        const rows = profile.signatures.filter((item) =>
+          bucket.severities.has(item.severity),
+        );
+        if (!rows.length) return null;
+        return (
+          <section key={bucket.key} className={`sig-section sig-${bucket.key}`}>
+            <header>
+              <strong>{bucket.label}</strong>
+              <span>{rows.length}</span>
+            </header>
+            {rows.map((item) => (
+              <div className="sig-row" key={item.tag}>
+                <a
+                  className="mitre-chip"
+                  href={`https://attack.mitre.org/techniques/${item.mitre.replace(".", "/")}/`}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={`MITRE ATT&CK ${item.mitre_name}`}
+                >
+                  {item.mitre}
+                </a>
+                <div>
+                  <b>{item.tag}</b>
+                  <small>{item.description}</small>
+                </div>
+              </div>
+            ))}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
 
 const TABS = [
   "Summary",
@@ -154,7 +235,7 @@ export default function ProcessDetailsPanel({
           </small>
         </div>
         <VerdictBadge verdict={profile.verdict} score={profile.score} />
-        <SeverityBadge severity={profile.severity} score={profile.score} />
+        <ScoreGauge score={profile.score} verdict={profile.verdict} />
         <button className="pd-close" onClick={onClose} title="Close details">
           <X size={14} />
         </button>
@@ -185,6 +266,8 @@ export default function ProcessDetailsPanel({
           </span>
         )}
       </div>
+
+      <SignatureSections profile={profile} />
 
       <div className="pd-tabs">
         {TABS.map((item) => (

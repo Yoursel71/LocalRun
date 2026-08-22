@@ -17,7 +17,7 @@ def severity_for_score(score: int) -> Severity:
     return "info"
 
 
-def _bounded_score(points: list[int]) -> int:
+def bounded_score(points: list[int]) -> int:
     probability = 1.0
     for point in sorted(set(points), reverse=True)[:8]:
         probability *= 1 - min(point, 55) / 100
@@ -39,7 +39,7 @@ def score_processes(
     result: list[ProcessRisk] = []
     for pid in sorted(set(starts) | set(by_pid)):
         process, items = starts.get(pid), by_pid.get(pid, [])
-        score = _bounded_score([item.score for item in items if item.score > 2])
+        score = bounded_score([item.score for item in items if item.score > 2])
         context = trust.get(pid)
         if context and items:
             if context.suspicious_context: score = min(100, score + min(12, len(context.suspicious_context) * 4))

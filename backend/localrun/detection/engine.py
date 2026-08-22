@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from ..models import Analysis, NormalizedEvent
 from ..yara import get_yara_engine
 from .baseline import BOOT_CHAIN, build_process_trust, is_browser, is_user_writable, suppress_background_findings
+from .classification import CategorySignal, classify_categories
 from .correlations import build_chains, correlate
 from .models import BehaviorChain, Finding, ProcessRisk, Verdict
 from .profiles import ProcessProfile, build_process_profiles
@@ -37,6 +38,7 @@ class DetectionResult:
     yara_matches: list[dict[str, Any]]
     yara_status: dict[str, Any]
     process_profiles: list[ProcessProfile]
+    category_signals: list[CategorySignal]
 
 
 _cache: dict[int, tuple[int, DetectionResult]] = {}
@@ -293,11 +295,12 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         analysis = db.get(Analysis, analysis_id)
         root_process, sample_pids = _root_context(events, analysis.root_process_pid if analysis else None, trust)
         yara_matches, yara_status = _scan_yara(events, sample_pids)
-        atomic = evaluate_rules(events, trust) + _yara_findings(yara_matches, events)
+        atomic = evaluate_rules(events, trust, root_process) + _yara_findings(yara_matches, events)
         all_findings, _ = correlate(events, atomic, root_process["pid"] if root_process else None)
         findings, suppressed = suppress_background_findings(all_findings, trust, events, sample_pids)
         chains = build_chains(events, findings, root_process["pid"] if root_process else None)
         process_risks = score_processes(events, findings, trust, sample_pids)
+        category_signals = classify_categories(chains, findings, process_risks)
         profiles = build_process_profiles(events, findings, suppressed, trust, process_risks, sample_pids, root_process["pid"] if root_process else None, yara_matches)
         iocs = _ioc_rows(events, findings, process_risks, sample_pids, yara_matches)
         persistence_count = sum(item.category == "persistence" for item in findings)
@@ -306,7 +309,7 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         result = DetectionResult(
             findings, suppressed, chains, process_risks, verdict, iocs, raw_event_count, len(events),
             {pid: item.as_dict() for pid, item in trust.items()}, _process_groups(events, process_risks),
-            root_process, yara_matches, yara_status, profiles,
+            root_process, yara_matches, yara_status, profiles, category_signals,
         )
         with _cache_lock:
             _cache[analysis_id] = (generation, result)

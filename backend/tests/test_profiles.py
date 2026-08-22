@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from localrun.db import SessionLocal
 from localrun.detection import analyze
-from localrun.detection.profiles import derive_command_tags, registry_operation
+from localrun.detection.profiles import command_signatures, derive_command_tags, registry_operation
 from localrun.main import app
 
 from test_detection import benign_events, create_analysis, event, suspicious_events
@@ -63,6 +63,29 @@ def test_command_tags_cover_lolbin_and_powershell_semantics():
     assert "Creates scheduled task" in derive_command_tags("schtasks.exe", "schtasks /create /tn Updater /tr C:\\evil.exe")
     assert "Deletes volume shadow copies" in derive_command_tags("cmd.exe", 'cmd /c "vssadmin delete shadows /all /quiet"')
     assert "Launches payload from user-writable path" in derive_command_tags("cmd.exe", 'cmd.exe /c "C:\\Users\\admin\\Downloads\\installer.bat"')
+
+
+def test_vm_sandbox_check_is_tagged_and_signed_with_mitre_technique():
+    tags = derive_command_tags("powershell.exe", "powershell.exe -Command \"Get-Process | where {$_.Name -eq 'vmtoolsd'}\"")
+    assert "Checks for VM/sandbox artifacts" in tags
+    signatures = command_signatures(tags)
+    hit = next(item for item in signatures if item["tag"] == "Checks for VM/sandbox artifacts")
+    assert hit["mitre"] == "T1497.001"
+    assert "sandbox" in hit["description"].lower()
+
+
+def test_generic_cmdlet_existence_check_is_not_a_vm_check_false_positive():
+    # Mirrors a real ANY.RUN sample: checking whether a cmdlet exists is routine
+    # PowerShell defensive coding, not virtualization/sandbox evasion.
+    tags = derive_command_tags(
+        "powershell.exe",
+        "\"C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\powershell.exe\" -C \"if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }\"",
+    )
+    assert "Checks for VM/sandbox artifacts" not in tags
+    assert "Suppresses errors silently" in tags
+    signatures = command_signatures(tags)
+    hit = next(item for item in signatures if item["tag"] == "Suppresses errors silently")
+    assert hit["description"] == "Hides errors and continues executing the command without stopping."
 
 
 def test_trusted_system_noise_is_classified_but_not_deleted():

@@ -206,7 +206,7 @@ def _analysis_or_404(db: Session, analysis_id: int) -> Analysis:
 def events(
     analysis_id: int,
     db: Db,
-    category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry"] | None = None,
+    category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry", "injection"] | None = None,
     search: str | None = None,
     process_pid: int | None = Query(default=None, ge=1),
     after_id: int | None = Query(default=None, ge=0),
@@ -305,6 +305,7 @@ def triage(analysis_id: int, db: Db, finding_limit: int = Query(1000, ge=1, le=5
         "process_profiles": [item.as_summary() for item in result.process_profiles[:5000]],
         "yara_matches": result.yara_matches[:500],
         "yara_status": result.yara_status,
+        "category_signals": [item.as_dict() for item in result.category_signals],
         "raw_event_count": result.raw_event_count,
         "normalized_event_count": result.normalized_event_count,
         "cache_hit": cache_hit,

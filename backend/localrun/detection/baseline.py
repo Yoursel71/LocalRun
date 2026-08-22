@@ -213,7 +213,7 @@ def suppress_background_findings(
     starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     visible: list[Finding] = []
     suppressed: list[Finding] = []
-    weak_network = {"FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "REPEATED_DNS", "UNCOMMON_DEST_PORT"}
+    weak_network = {"FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "REPEATED_DNS", "UNCOMMON_DEST_PORT", "REGULAR_BEACON_INTERVAL"}
     baseline_rules = weak_network | {"SERVICE_INTERACTIVE_CHILD", "FILE_TEMP_RUNTIME_DLL"}
     for item in findings:
         context = trust.get(item.process_pid or -1)

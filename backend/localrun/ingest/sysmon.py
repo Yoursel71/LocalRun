@@ -86,6 +86,37 @@ def event_from_xml(xml: str) -> EventCreate | None:
             detail=data.get("QueryResults") or None,
             protocol="dns",
         )
+    if event_id in {"8", "10"}:
+        # CreateRemoteThread / ProcessAccess report the *acting* process as
+        # SourceProcessId/SourceImage, not the generic ProcessId/Image the other
+        # event IDs use -- override base's process fields to the source, not the
+        # (unset) generic ones, so this attributes to the injecting process.
+        source_image = data.get("SourceImage")
+        target_pid = as_int(data.get("TargetProcessId"))
+        target_image = data.get("TargetImage")
+        return EventCreate(
+            **{
+                **base,
+                "process_pid": as_int(data.get("SourceProcessId")),
+                "process_name": Path(source_image or "").name or None,
+                "process_path": source_image or None,
+            },
+            category="injection",
+            action="remote_thread" if event_id == "8" else "process_access",
+            target=target_image or (f"pid:{target_pid}" if target_pid else None),
+            detail=json.dumps(
+                {"target_pid": target_pid, "target_image": target_image, "granted_access": data.get("GrantedAccess"), "start_module": data.get("StartModule")},
+                ensure_ascii=False,
+            ),
+        )
+    if event_id == "25":
+        return EventCreate(
+            **base,
+            category="injection",
+            action="process_tampering",
+            target=data.get("Image"),
+            detail=data.get("Type"),
+        )
     return None
 
 

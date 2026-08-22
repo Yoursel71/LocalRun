@@ -15,6 +15,8 @@ CORRELATION_SPECS = {
     "PROCESS_QUICK_NETWORK": RuleSpec("PROCESS_QUICK_NETWORK", "Process connected shortly after launch", "A process made a network connection within thirty seconds of starting.", "low", 12, "network"),
     "DROPPED_EXEC_NETWORK": RuleSpec("DROPPED_EXEC_NETWORK", "Newly dropped executable established network access", "A recently created and launched executable contacted a remote endpoint.", "high", 36, "network"),
     "DNS_NETWORK_CORRELATION": RuleSpec("DNS_NETWORK_CORRELATION", "DNS query followed by network connection", "A process queried DNS and then connected within sixty seconds.", "low", 10, "network"),
+    "CRED_STORE_ACCESS_THEN_EGRESS": RuleSpec("CRED_STORE_ACCESS_THEN_EGRESS", "Credential store access followed by network egress", "A process that accessed a browser credential or cookie store made a network connection shortly afterward.", "high", 44, "network"),
+    "DOWNLOAD_DROP_EXECUTE": RuleSpec("DOWNLOAD_DROP_EXECUTE", "Downloaded content was dropped and executed", "A built-in download tool ran shortly before a file was created and then launched from the same path.", "high", 42, "process"),
 }
 
 
@@ -43,6 +45,8 @@ def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding], roo
         elif event.category == "dns" or event.protocol == "dns" or event.action in {"dns_query", "query"}:
             dns[event.process_pid].append(event)
 
+    download_findings = sorted((item for item in atomic_findings if item.rule_id == "DOWNLOAD_TOOL_EXEC"), key=lambda item: item.timestamp)
+
     correlated: list[Finding] = []
     dropped_by_pid: dict[int, Finding] = {}
     for process in process_starts:
@@ -53,6 +57,10 @@ def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding], roo
             item = finding(CORRELATION_SPECS["FILE_DROP_EXECUTED"], process, target=process.process_path, evidence={"created_at": source.timestamp, "executed_at": process.timestamp, "sha256": source.sha256}, event_ids=[source.id, process.id])
             correlated.append(item)
             if process.process_pid: dropped_by_pid[process.process_pid] = item
+            download_candidates = [dl for dl in download_findings if 0 <= _seconds(dl.timestamp, source.timestamp) <= 300]
+            if download_candidates:
+                dl = download_candidates[-1]
+                correlated.append(finding(CORRELATION_SPECS["DOWNLOAD_DROP_EXECUTE"], process, target=process.process_path, evidence={"download_tool": dl.process_name, "dropped_path": process.process_path}, event_ids=sorted(set(dl.event_ids + [source.id, process.id]))))
         renames = [event for event in file_renames.get(image, []) if 0 <= _seconds(event.timestamp, process.timestamp) <= 120]
         if renames:
             source = renames[-1]
@@ -76,6 +84,15 @@ def correlate(events: list[NormalizedEvent], atomic_findings: list[Finding], roo
             if candidates:
                 query = candidates[-1]
                 correlated.append(finding(CORRELATION_SPECS["DNS_NETWORK_CORRELATION"], network, target=network.domain or network.dst_ip, evidence={"domain": query.domain, "remote_ip": network.dst_ip}, event_ids=[query.id, network.id]))
+                break
+
+    for item in atomic_findings:
+        if item.category != "credential_access" or not item.process_pid:
+            continue
+        for network in networks.get(item.process_pid, []):
+            elapsed = _seconds(item.timestamp, network.timestamp)
+            if 0 <= elapsed <= 120:
+                correlated.append(finding(CORRELATION_SPECS["CRED_STORE_ACCESS_THEN_EGRESS"], network, target=f"{network.dst_ip}:{network.dst_port or ''}", evidence={"credential_finding": item.rule_id, "seconds_after_access": round(elapsed, 3)}, event_ids=sorted(set(item.event_ids + [network.id]))))
                 break
 
     all_findings = collapse_findings(atomic_findings + correlated)
@@ -122,7 +139,7 @@ def build_chains(events: list[NormalizedEvent], findings: list[Finding], root_pi
         categories = {item.category for item in meaningful}
         if len(meaningful) < 2 or len(categories) < 2:
             continue
-        weak_context = {"PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "UNCOMMON_DEST_PORT", "REPEATED_DNS"}
+        weak_context = {"PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION", "UNCOMMON_DEST_PORT", "REPEATED_DNS", "REGULAR_BEACON_INTERVAL"}
         strong_rules = {item.rule_id for item in meaningful if item.rule_id not in weak_context}
         if len(strong_rules) < 2:
             continue

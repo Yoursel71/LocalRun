@@ -50,6 +50,7 @@ function synthesize(process: Process): ProcessProfileSummary {
     is_root: false,
     interpreter: false,
     tags: [],
+    signatures: [],
     yara: [],
     relevant: true,
     relevance_reasons: ["awaiting first analysis pass"],

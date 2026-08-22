@@ -38,6 +38,7 @@ import type {
   BehaviorChain,
   CaptureStatus,
   Category,
+  CategorySignal,
   Event,
   Finding,
   IOC,
@@ -163,7 +164,8 @@ export default function App() {
     [showSuppressed, setShowSuppressed] = useState(false),
     [rootProcess, setRootProcess] = useState<RootProcess | null>(null),
     [yaraMatches, setYaraMatches] = useState<YaraMatch[]>([]),
-    [yaraStatus, setYaraStatus] = useState<YaraStatus | null>(null);
+    [yaraStatus, setYaraStatus] = useState<YaraStatus | null>(null),
+    [categorySignals, setCategorySignals] = useState<CategorySignal[]>([]);
   const [view, setView] = useState<View>("overview"),
     [source, setSource] = useState("all"),
     [query, setQuery] = useState(""),
@@ -288,6 +290,7 @@ export default function App() {
         setRootProcess(triage.root_process);
         setYaraMatches(triage.yara_matches);
         setYaraStatus(triage.yara_status);
+        setCategorySignals(triage.category_signals || []);
       })
       .catch((e) => setError(e.message));
   }, [analysisId, triageReload]);
@@ -475,6 +478,7 @@ export default function App() {
             findings={findings}
             profiles={profileMap}
             yaraCount={yaraMatches.length}
+            categorySignals={categorySignals}
             backgroundObservations={backgroundObservations}
             trustedProcessesHidden={trustedProcessesHidden}
             showingBackground={showSuppressed}
@@ -1023,6 +1027,14 @@ export default function App() {
   );
 }
 
+const CATEGORY_SIGNAL_LABELS: Record<string, string> = {
+  rat: "RAT",
+  worm: "Worm",
+  ransomware: "Ransomware",
+  stealer: "Stealer",
+  trojan_downloader: "Trojan-Downloader",
+};
+
 function VerdictPanel({
   verdict,
   rootProcess,
@@ -1030,6 +1042,7 @@ function VerdictPanel({
   findings,
   profiles,
   yaraCount,
+  categorySignals,
   backgroundObservations,
   trustedProcessesHidden,
   showingBackground,
@@ -1041,6 +1054,7 @@ function VerdictPanel({
   findings: Finding[];
   profiles: Map<number, ProcessProfileSummary>;
   yaraCount: number;
+  categorySignals: CategorySignal[];
   backgroundObservations: number;
   trustedProcessesHidden: number;
   showingBackground: boolean;
@@ -1074,6 +1088,15 @@ function VerdictPanel({
         <span>VERDICT</span>
         <h2>{verdict.level.toUpperCase()} <small>{verdict.score}/100</small></h2>
         <strong className="confidence">Confidence: {verdict.confidence[0].toUpperCase() + verdict.confidence.slice(1)}</strong>
+        {!!categorySignals.length && (
+          <div className="category-signals">
+            {categorySignals.map((signal) => (
+              <span className="category-badge" key={signal.category}>
+                {CATEGORY_SIGNAL_LABELS[signal.category] || signal.category} ({signal.confidence})
+              </span>
+            ))}
+          </div>
+        )}
         <p>{verdict.explanation}</p>
         <div className="primary-behavior">
           <h3>Primary behavior</h3>

@@ -50,6 +50,56 @@ def test_sysmon_configuration_change_xml():
     assert event.action == "sysmon_config_change"
 
 
+def test_sysmon_create_remote_thread_xml():
+    xml = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System><EventID>8</EventID><TimeCreated SystemTime="2026-08-21T09:14:03.000Z"/></System>
+      <EventData>
+        <Data Name="SourceProcessId">4200</Data><Data Name="SourceImage">C:\\Users\\analyst\\AppData\\Local\\Temp\\loader.exe</Data>
+        <Data Name="TargetProcessId">612</Data><Data Name="TargetImage">C:\\Windows\\System32\\lsass.exe</Data>
+        <Data Name="StartModule"></Data>
+      </EventData>
+    </Event>"""
+    event = event_from_xml(xml)
+    assert event is not None
+    assert event.category == "injection"
+    assert event.action == "remote_thread"
+    assert event.process_pid == 4200
+    assert event.process_name == "loader.exe"
+    assert event.target == r"C:\Windows\System32\lsass.exe"
+
+
+def test_sysmon_process_access_xml():
+    xml = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System><EventID>10</EventID><TimeCreated SystemTime="2026-08-21T09:14:03.000Z"/></System>
+      <EventData>
+        <Data Name="SourceProcessId">4200</Data><Data Name="SourceImage">C:\\Users\\analyst\\AppData\\Local\\Temp\\loader.exe</Data>
+        <Data Name="TargetProcessId">612</Data><Data Name="TargetImage">C:\\Windows\\System32\\lsass.exe</Data>
+        <Data Name="GrantedAccess">0x1410</Data>
+      </EventData>
+    </Event>"""
+    event = event_from_xml(xml)
+    assert event is not None
+    assert event.category == "injection"
+    assert event.action == "process_access"
+    assert event.process_pid == 4200
+    assert '"granted_access": "0x1410"' in event.detail
+
+
+def test_sysmon_process_tampering_xml():
+    xml = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System><EventID>25</EventID><TimeCreated SystemTime="2026-08-21T09:14:03.000Z"/></System>
+      <EventData>
+        <Data Name="ProcessId">4200</Data><Data Name="Image">C:\\Users\\analyst\\AppData\\Local\\Temp\\loader.exe</Data>
+        <Data Name="Type">Process doppelganging</Data>
+      </EventData>
+    </Event>"""
+    event = event_from_xml(xml)
+    assert event is not None
+    assert event.category == "injection"
+    assert event.action == "process_tampering"
+    assert event.detail == "Process doppelganging"
+
+
 def test_tshark_tab_rows():
     row = "1724231643.000000\tTCP\t10.10.10.25\t\t51842\t\t93.184.216.34\t\t443\t\t\texample.com\t"
     events = parse_tshark_rows(row)

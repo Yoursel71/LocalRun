@@ -49,6 +49,52 @@ def registry_operation(action: str, value_name: str | None) -> str:
     return action or "unknown"
 
 
+# Tag -> MITRE ATT&CK mapping + analyst-facing description, shown as a signature
+# card under the command line (ANY.RUN-style "Process details" behavior list).
+TAG_SIGNATURES: dict[str, dict[str, str]] = {
+    "Encoded PowerShell": {"mitre": "T1059.001", "mitre_name": "PowerShell", "severity": "medium", "description": "Runs a Base64-encoded command, hiding the real instructions from a plain command-line view."},
+    "ExecutionPolicy bypass": {"mitre": "T1059.001", "mitre_name": "PowerShell", "severity": "medium", "description": "Disables PowerShell's script execution restrictions for this session."},
+    "Hidden window": {"mitre": "T1564.003", "mitre_name": "Hidden Window", "severity": "medium", "description": "Runs with no visible window so the user does not see the command executing."},
+    "No PowerShell profile": {"mitre": "T1059.001", "mitre_name": "PowerShell", "severity": "info", "description": "Skips the user's PowerShell profile script, a common way to run cleanly outside normal user context."},
+    "Download cradle": {"mitre": "T1105", "mitre_name": "Ingress Tool Transfer", "severity": "high", "description": "Downloads and typically executes remote content directly in memory."},
+    "Invoke-Expression": {"mitre": "T1059.001", "mitre_name": "PowerShell", "severity": "medium", "description": "Dynamically evaluates a string as code, often used to run obfuscated or downloaded payloads."},
+    "Base64 decoding": {"mitre": "T1140", "mitre_name": "Deobfuscate/Decode Files or Information", "severity": "medium", "description": "Decodes Base64 content at runtime, a common obfuscation step before execution."},
+    "Chained shell commands": {"mitre": "T1059.003", "mitre_name": "Windows Command Shell", "severity": "low", "description": "Chains multiple shell commands together in a single invocation."},
+    "Hides file attributes (+h/+s)": {"mitre": "T1564.001", "mitre_name": "Hidden Files and Directories", "severity": "medium", "description": "Marks a file hidden and/or system so it is not shown in normal directory listings."},
+    "Creates scheduled task": {"mitre": "T1053.005", "mitre_name": "Scheduled Task", "severity": "high", "description": "Registers a scheduled task, a common persistence mechanism."},
+    "Creates/configures service": {"mitre": "T1543.003", "mitre_name": "Windows Service", "severity": "high", "description": "Creates or reconfigures a Windows service, a common persistence and privilege mechanism."},
+    "Sets startup registry value": {"mitre": "T1547.001", "mitre_name": "Registry Run Keys", "severity": "high", "description": "Writes a Run-key value so a program launches automatically at logon."},
+    "Certutil download/decode": {"mitre": "T1140", "mitre_name": "Deobfuscate/Decode Files or Information", "severity": "high", "description": "Abuses the built-in certutil.exe to download or decode a payload instead of a normal tool."},
+    "BITS download": {"mitre": "T1197", "mitre_name": "BITS Jobs", "severity": "medium", "description": "Uses the Background Intelligent Transfer Service to fetch a file, which can survive reboots and evade some monitoring."},
+    "Command-line downloader": {"mitre": "T1105", "mitre_name": "Ingress Tool Transfer", "severity": "medium", "description": "Fetches a remote file from the command line."},
+    "MSHTA script/URL execution": {"mitre": "T1218.005", "mitre_name": "Mshta", "severity": "high", "description": "Uses the signed mshta.exe binary to execute a script or remote HTML application."},
+    "Regsvr32 scriptlet execution": {"mitre": "T1218.010", "mitre_name": "Regsvr32", "severity": "high", "description": "Uses regsvr32.exe to execute a remote or local scriptlet, a known signed-binary proxy technique."},
+    "Suspicious rundll32 target": {"mitre": "T1218.011", "mitre_name": "Rundll32", "severity": "high", "description": "Invokes rundll32.exe against a script, URL, or user-writable path rather than a normal installed DLL."},
+    "Windows Script Host": {"mitre": "T1059.005", "mitre_name": "Visual Basic", "severity": "medium", "description": "Executes a VBScript/JScript file through the Windows Script Host."},
+    "Runs JAR from user-writable path": {"mitre": "T1204.002", "mitre_name": "Malicious File", "severity": "medium", "description": "Runs a Java archive from a user-writable directory rather than an installed application path."},
+    "Deletes volume shadow copies": {"mitre": "T1490", "mitre_name": "Inhibit System Recovery", "severity": "critical", "description": "Deletes shadow copies, removing a common recovery path — strongly associated with ransomware."},
+    "Launches payload from user-writable path": {"mitre": "T1204.002", "mitre_name": "Malicious File", "severity": "high", "description": "Executes a file from a user-writable location such as Temp, Downloads, or AppData."},
+    "Checks for VM/sandbox artifacts": {"mitre": "T1497.001", "mitre_name": "System Checks", "severity": "medium", "description": "Queries for known virtualization or sandbox artifacts before deciding whether to continue — a common anti-analysis check."},
+    "Suppresses errors silently": {"mitre": "T1059.001", "mitre_name": "PowerShell", "severity": "info", "description": "Hides errors and continues executing the command without stopping."},
+}
+
+
+def command_signatures(tags: list[str]) -> list[dict[str, str]]:
+    """Expand semantic tags into MITRE-mapped signature cards for the UI."""
+    return [{"tag": tag, **TAG_SIGNATURES[tag]} for tag in tags if tag in TAG_SIGNATURES]
+
+
+# Deliberately limited to explicit product/tool names. Generic WMI calls
+# (Get-CimInstance, Get-WmiObject, Win32_BIOS, ...) are common in ordinary
+# inventory scripts and must NOT trigger this on their own — that would just
+# reintroduce the false-positive problem this project already fixed once.
+VM_SANDBOX_MARKERS = (
+    "vmware", "virtualbox", "vbox", "qemu", "sandboxie", "sbiedll",
+    "vboxservice", "vboxtray", "vmtoolsd", "vmusrvc", "vmwareservice",
+    "identifyvm", "isvirtualmachine", "iswindowscontainerenvironment",
+)
+
+
 def derive_command_tags(name: str | None, command: str | None) -> list[str]:
     """Semantic tags for command execution behavior. Tags support triage; they are not verdicts."""
     tags: list[str] = []
@@ -69,6 +115,7 @@ def derive_command_tags(name: str | None, command: str | None) -> list[str]:
         if has("downloadstring", "downloadfile", "invoke-webrequest", "start-bitstransfer", "net.webclient", "iwr "): tags.append("Download cradle")
         if has("invoke-expression", "iex(", "iex "): tags.append("Invoke-Expression")
         if has("frombase64string"): tags.append("Base64 decoding")
+        if "silentlycontinue" in lowered: tags.append("Suppresses errors silently")
     if binary == "cmd.exe":
         if lowered.count("&&") + lowered.count("||") + lowered.count("&") >= 2: tags.append("Chained shell commands")
     if binary == "attrib.exe" and re.search(r"\+\s*[hs]\b", lowered): tags.append("Hides file attributes (+h/+s)")
@@ -85,6 +132,7 @@ def derive_command_tags(name: str | None, command: str | None) -> list[str]:
     if binary in {"java.exe", "javaw.exe"} and "-jar" in lowered and is_user_writable(lowered): tags.append("Runs JAR from user-writable path")
     if ("vssadmin" in lowered and "delete" in lowered and "shadows" in lowered) or ("shadowcopy" in lowered and "delete" in lowered):
         tags.append("Deletes volume shadow copies")
+    if has(*VM_SANDBOX_MARKERS): tags.append("Checks for VM/sandbox artifacts")
     if binary in {"cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "explorer.exe"}:
         for match in re.finditer(r"[a-z]:\\[^\s\"';|&<>]+", lowered):
             path = match.group(0)
@@ -165,6 +213,7 @@ class ProcessProfile:
     is_root: bool = False
     interpreter: bool = False
     tags: list[str] = field(default_factory=list)
+    signatures: list[dict[str, str]] = field(default_factory=list)
     yara: list[dict[str, Any]] = field(default_factory=list)
     relevant: bool = False
     relevance_reasons: list[str] = field(default_factory=list)
@@ -187,7 +236,7 @@ class ProcessProfile:
         "pid", "ppid", "name", "image_path", "command_line", "username", "start_time", "end_time",
         "state", "parent_name", "children", "counters", "score", "severity", "verdict",
         "trust_score", "signed", "signature_valid", "publisher", "signer_subject", "sha256",
-        "sample_tree", "is_root", "interpreter", "tags", "yara", "relevant", "relevance_reasons",
+        "sample_tree", "is_root", "interpreter", "tags", "signatures", "yara", "relevant", "relevance_reasons",
         "display_class", "finding_count", "background_finding_count", "first_activity", "last_activity",
     )
 
@@ -500,6 +549,7 @@ def build_process_profiles(
         profile.is_root = pid == root_pid
         profile.interpreter = (profile.name or "").lower() in COMMAND_INTERPRETERS
         profile.tags = derive_command_tags(profile.name, profile.command_line)
+        profile.signatures = command_signatures(profile.tags)
         # Attach YARA matches to the file rows they belong to, then to the process.
         for row in item.files.values():
             hits = yara_by_path.get(row.path.lower(), [])

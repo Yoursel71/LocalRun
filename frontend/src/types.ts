@@ -163,6 +163,21 @@ export interface TriageResponse {
   process_profiles: ProcessProfileSummary[];
   yara_matches: YaraMatch[];
   yara_status: YaraStatus;
+  category_signals: CategorySignal[];
+}
+
+export type MalwareCategory =
+  | "rat"
+  | "worm"
+  | "ransomware"
+  | "stealer"
+  | "trojan_downloader";
+
+export interface CategorySignal {
+  category: MalwareCategory;
+  confidence: number;
+  contributing_chains: string[];
+  contributing_rules: string[];
 }
 
 export interface BehaviorChain {
@@ -315,6 +330,7 @@ export interface ProcessProfileSummary {
   is_root: boolean;
   interpreter: boolean;
   tags: string[];
+  signatures: CommandSignature[];
   yara: ProfileYaraHit[];
   relevant: boolean;
   relevance_reasons: string[];
@@ -323,6 +339,14 @@ export interface ProcessProfileSummary {
   background_finding_count: number;
   first_activity: string | null;
   last_activity: string | null;
+}
+
+export interface CommandSignature {
+  tag: string;
+  mitre: string;
+  mitre_name: string;
+  severity: string;
+  description: string;
 }
 
 export interface ProfileYaraHit {

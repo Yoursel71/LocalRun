@@ -118,6 +118,8 @@ internal sealed class EtwCollector : IDisposable
         {
             if (data.CreateDisposition != CreateDisposition.OPEN_EXISTING)
                 EmitFile(data, "create");
+            else if (SensitiveFileTargets.IsSensitive(data.FileName))
+                EmitFile(data, "open_sensitive");
         });
     }
 
