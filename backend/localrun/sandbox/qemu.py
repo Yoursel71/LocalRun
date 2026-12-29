@@ -86,10 +86,13 @@ def qemu_arguments(*, name: str, serial: str, disk: Path, variables: Path, socke
     no shared folder, USB passthrough, sound, clipboard, or guest agent channel."""
     network = "user,id=net0,ipv6=off,restrict=on,net=10.10.10.0/24,host=10.10.10.254,dns=10.10.10.253,dhcpstart=10.10.10.100"
     if gateway:
-        network += f",guestfwd=tcp:10.10.10.1:8000-cmd:{TOOLS}/socat - UNIX-CONNECT:{_plain(gateway)}"
+        # socat would write its errors, with paths of this computer, to the guest.
+        network += f",guestfwd=tcp:10.10.10.1:8000-cmd:{TOOLS}/socat -lf /dev/null - UNIX-CONNECT:{_plain(gateway)}"
     arguments = [
         "-name", name, "-nodefaults", "-no-user-config", "-display", "none",
-        "-sandbox", "on,obsolete=deny,elevateprivileges=deny,resourcecontrol=deny",
+        # Without elevateprivileges=deny: it kills socat, which the network code starts with setsid().
+        # Flatpak already takes every capability away and sets no_new_privs for all of them.
+        "-sandbox", "on,obsolete=deny,resourcecontrol=deny",
         "-machine", "q35,accel=kvm,smm=on,vmport=off", "-global", "driver=cfi.pflash01,property=secure,value=on",
         "-cpu", "host", "-smp", f"{CPUS},sockets=1,cores={CPUS},threads=1", "-m", str(MEMORY_MB), "-rtc", "base=localtime",
         "-smbios", f"type=1,manufacturer=LocalRun,product=LocalRun Sandbox,serial={serial}",

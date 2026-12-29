@@ -3,13 +3,22 @@
 $ErrorActionPreference = 'Stop'
 $port = @([IO.Ports.SerialPort]::GetPortNames())[0]
 if (-not $port) { $port = 'COM1' }
-function Say($text) { cmd.exe /c "echo LOCALRUN $text>\\.\$port" }
+function Say($text) {
+    foreach ($attempt in 1..5) {  # the port can be busy for a moment
+        cmd.exe /c "(echo LOCALRUN $text >\\.\$port) 2>nul"
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Milliseconds 500
+    }
+}
 
 try {
     if ((Get-CimInstance Win32_ComputerSystem).Model -ne 'LocalRun Sandbox') { throw 'This is not the LocalRun virtual machine.' }
     $program = $PSScriptRoot
     $data = "$env:ProgramData\LocalRun"
-    if (Test-Path "$data\setup.log") { cmd.exe /c "type `"$data\setup.log`" >\\.\$port"; Remove-Item "$data\setup.log" }
+    if (Test-Path "$data\setup.log") {
+        Select-String "$data\setup.log" -Pattern '^LOCALRUN (.+)' -ErrorAction SilentlyContinue | ForEach-Object { Say $_.Matches[0].Groups[1].Value.Trim() }
+        Remove-Item "$data\setup.log" -ErrorAction SilentlyContinue
+    }
 
     # A static address without gateway or DNS server.
     $card = Get-NetAdapter -Physical | Select-Object -First 1

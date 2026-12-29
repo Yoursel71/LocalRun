@@ -22,6 +22,9 @@ internal sealed class EtwCollector : IDisposable
     private readonly OncePerProcess sensitiveOpens = new();
     private readonly OncePerProcess injections = new();
     private readonly RemoteThreadFilter remoteThreads = new();
+    private readonly SandboxRunner runner = SandboxRunner.Find();
+    private readonly RegistryKeyNames keyNames = new();
+    private readonly RepeatFilter registryRepeats = new(TimeSpan.FromSeconds(10));
     private readonly ConcurrentDictionary<int, string> processNames = new();
     private int? lsassPid;
     private TraceEventSession? session;
@@ -66,6 +69,8 @@ internal sealed class EtwCollector : IDisposable
         kernel.FileIORename += data => HandleFile(data, "rename");
         kernel.FileIODelete += data => HandleFile(data, "delete");
         kernel.FileIOFileDelete += data => HandleFile(data, "delete");
+        kernel.RegistryKCBCreate += data => keyNames.Learn(data.KeyHandle, data.KeyName);
+        kernel.RegistryKCBDelete += data => keyNames.Forget(data.KeyHandle);
         kernel.RegistryCreate += data => HandleRegistry(data, "create");
         kernel.RegistrySetValue += data => HandleRegistry(data, "modify");
         kernel.RegistryDelete += data => HandleRegistry(data, "delete");
@@ -86,6 +91,7 @@ internal sealed class EtwCollector : IDisposable
         diagnosticsCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         diagnosticsTask = Task.Run(() => MonitorTelemetryAsync(diagnosticsCancellation.Token), diagnosticsCancellation.Token);
         processingTask = Task.Run(() => session.Source.Process(), cancellationToken);
+        LearnOpenKeys();
     }
 
     private void OnKernelEvent(TraceEvent data)
@@ -121,7 +127,7 @@ internal sealed class EtwCollector : IDisposable
 
     private void HandleProcess(TraceEvent data, string action) => Handle(data, () => EmitProcess(data, action));
     private void HandleFile(TraceEvent data, string action) => Handle(data, () => EmitFile(data, action));
-    private void HandleRegistry(TraceEvent data, string action) => Handle(data, () => EmitRegistry(data, action));
+    private void HandleRegistry(RegistryTraceData data, string action) => Handle(data, () => EmitRegistry(data, action));
     private void HandleNetwork(TraceEvent data, string protocol, string action) => Handle(data, () => EmitNetwork(data, protocol, action));
     private void HandleImage(TraceEvent data) => Handle(data, () => EmitImage(data));
 
@@ -173,7 +179,7 @@ internal sealed class EtwCollector : IDisposable
 
     private void Handle(TraceEvent data, Action handler)
     {
-        if (data.ProcessID == ownProcessId) return;
+        if (data.ProcessID == ownProcessId || (runner.Is(data.ProcessID) && data is not ProcessTraceData)) return;
         try { handler(); }
         catch (Exception exception) { Debug.WriteLine($"Ignored undecodable ETW event {data.EventName}: {exception.Message}"); }
     }
@@ -205,6 +211,7 @@ internal sealed class EtwCollector : IDisposable
             else
             {
                 processNames.TryRemove(current, out _);
+                runner.Ended(current);
                 remoteThreads.ProcessEnded(current);
                 sensitiveOpens.Forget(current);
                 injections.Forget(current);
@@ -235,12 +242,34 @@ internal sealed class EtwCollector : IDisposable
         if (action == "create" && IsExecutable(path)) _ = HashWhenReadyAsync(path, data.ProcessID, data.ProcessName);
     }
 
-    private void EmitRegistry(TraceEvent data, string action)
+    /// <summary>
+    /// Windows lists the names of all open keys only when a trace ends, so a second trace is
+    /// ended right away. The main one is already running and misses nothing in between.
+    /// </summary>
+    private void LearnOpenKeys()
+    {
+        try
+        {
+            using var listing = new TraceEventSession($"LocalRun-keys-{ownProcessId}") { StopOnDispose = true };
+            listing.EnableKernelProvider(KernelTraceEventParser.Keywords.Registry);
+            listing.Source.Kernel.RegistryKCBRundownBegin += data => keyNames.LearnOlder(data.KeyHandle, data.KeyName);
+            listing.Source.Kernel.RegistryKCBRundownEnd += data => keyNames.LearnOlder(data.KeyHandle, data.KeyName);
+            var reading = Task.Run(() => listing.Source.Process(), cancellationToken);
+            Thread.Sleep(200);
+            listing.Stop();
+            reading.Wait(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception exception) { Console.Error.WriteLine($"[warning] Writes to registry keys that are already open may be missed: {exception.Message}"); }
+    }
+
+    private void EmitRegistry(RegistryTraceData data, string action)
     {
         var eventName = data.EventName;
-        var key = Text(data, "KeyName", "KeyPath");
+        var key = keyNames.Resolve(data.KeyHandle, data.KeyName);
         if (string.IsNullOrWhiteSpace(key)) return;
-        var valueName = Text(data, "ValueName");
+        var valueName = data.ValueName;
+        // Values whose content matters are always reported; a later write may differ.
+        if (!RegistryValueReader.IsWatched(key, valueName) && registryRepeats.IsRepeat(data.ProcessID, $"{action}|{key}|{valueName}", Timestamp(data))) return;
         var item = new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "registry", Action = action,

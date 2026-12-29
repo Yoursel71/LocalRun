@@ -73,7 +73,9 @@ async def _refuse(send, status: int, detail: str) -> None:
 def serve_guest(app, socket_path: Path):
     """Serve the gateway on a Unix socket for as long as one run lasts."""
     import uvicorn
-    server = uvicorn.Server(uvicorn.Config(GuestGateway(app), uds=str(socket_path), lifespan="off", log_level="warning", access_log=False, ws="none"))
+    # The self-test is silent for longer than uvicorn's five seconds. If the connection closed
+    # meanwhile, the runner's next request would be lost; so it stays open for the longest run.
+    server = uvicorn.Server(uvicorn.Config(GuestGateway(app), uds=str(socket_path), lifespan="off", log_level="warning", access_log=False, ws="none", timeout_keep_alive=1800))
     thread = threading.Thread(target=server.run, name="localrun-guest-gateway", daemon=True)
     thread.start()
     try:
