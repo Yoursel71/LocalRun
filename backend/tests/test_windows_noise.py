@@ -241,6 +241,9 @@ def test_the_powershell_policy_probe_is_not_a_dropped_script():
     shell = process(10, 1000, 750, "powershell.exe", rf"{SYSTEM32}\WindowsPowerShell\v1.0\powershell.exe", target="powershell -NoProfile")
     _id, result = result_for("noise-policy-probe", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=probe)])
     assert not {"FILE_TEMP_DROP", "SCRIPT_CREATED"} & {item.rule_id for item in result.findings}
+    # The random name can look like a picture that is really a script.
+    _id, result = result_for("noise-policy-probe-picture", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=rf"{temp}\__PSScriptPolicyTest_1ofhmm0t.png.ps1")])
+    assert not {"FILE_TEMP_DROP", "SCRIPT_CREATED", "DOUBLE_EXTENSION_FILE"} & {item.rule_id for item in result.findings}
     # Any other script, or one with this name that is then run, stays visible.
     _id, result = result_for("noise-real-script", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=rf"{temp}\stage.ps1")])
     assert "SCRIPT_CREATED" in {item.rule_id for item in result.findings}

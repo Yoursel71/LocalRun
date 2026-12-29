@@ -397,7 +397,7 @@ On one Linux computer with Windows 11 Pro, build 26300, Turkish:
 | Isolation self-test | 8 of 8 checks as expected, about 20 to 45 seconds with the start of Windows |
 | A harmless program that writes to AppData, adds its own Run key, and connects to `10.10.10.1:8000` | All of it is recorded; the autostart entry and the connection are steps in What happened |
 | A harmless script with a scheduled task, a Startup file, a Run value, and a copied program | All four appear as steps |
-| Five minutes of an idle Windows | Verdict 0, no findings, in about 34,000 recorded events |
+| Five minutes of an idle Windows | Verdict 0, no findings, in 47,280 recorded events |
 | After every run | No VM process, disk copy, run disc, or socket is left |
 
 No malware was used. Not tested: other Windows editions and languages, other Linux distributions, and samples that attack the virtual machine itself.

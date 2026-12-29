@@ -251,7 +251,7 @@ def suppress_windows_housekeeping(
 
     def reason(item: Finding) -> str | None:
         path = _clean(item.target).lower()
-        if item.rule_id in _WRITE_RULES and _strip_exe((item.process_name or "").lower()) in {"powershell", "pwsh"} and (probe := _POLICY_PROBE.search(path)) and probe.group(1) not in commands:
+        if item.rule_id in _WRITE_RULES | {"DOUBLE_EXTENSION_FILE"} and _strip_exe((item.process_name or "").lower()) in {"powershell", "pwsh"} and (probe := _POLICY_PROBE.search(path)) and probe.group(1) not in commands:
             return "PowerShell creates and deletes this test file at every start."
         trusted_actor = item.process_pid in trusted
         actor = _strip_exe((item.process_name or "").lower())
