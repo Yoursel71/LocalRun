@@ -67,7 +67,7 @@ import {
   targetOf,
   tones,
 } from "./ui";
-import { isRecording, maskReport, setRecording } from "./recording";
+import { isRecording, maskDownload, setRecording } from "./recording";
 import ProcessTreePanel from "./components/ProcessTree";
 import ProcessDetailsPanel from "./components/ProcessDetails";
 import WhatHappened from "./components/WhatHappened";
@@ -983,7 +983,7 @@ export default function App() {
                         downloadFile(
                           `${API}/analyses/${analysisId}/report?format=markdown`,
                           "localrun-report.md",
-                          recording ? maskReport : undefined,
+                          recording ? maskDownload : undefined,
                         ).catch((e) => setError(e.message));
                       setExportOpen(false);
                     }}
@@ -998,6 +998,7 @@ export default function App() {
                         downloadFile(
                           `${API}/analyses/${analysisId}/sigma?download=true`,
                           "localrun-sigma.yml",
+                          recording ? maskDownload : undefined,
                         ).catch((e) => setError(e.message));
                       setExportOpen(false);
                     }}

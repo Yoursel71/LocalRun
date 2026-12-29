@@ -237,7 +237,7 @@ def _analysis_or_404(db: Session, analysis_id: int) -> Analysis:
 def events(
     analysis_id: int,
     db: Db,
-    category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry", "injection"] | None = None,
+    category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry", "injection", "defense", "account", "wmi"] | None = None,
     search: str | None = None,
     process_pid: int | None = Query(default=None, ge=1),
     ids: str | None = Query(default=None, max_length=4000, pattern=r"^\d{1,18}(,\d{1,18})*$"),

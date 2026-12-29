@@ -163,7 +163,7 @@ export async function downloadFile(
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const blob = transform
-    ? new Blob([transform(await response.text())], { type: "text/markdown" })
+    ? new Blob([transform(await response.text())], { type: "text/plain;charset=utf-8" })
     : await response.blob();
   const disposition = response.headers.get("content-disposition") || "";
   const match = disposition.match(/filename="?([^"]+)"?/);

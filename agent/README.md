@@ -9,9 +9,22 @@ dotnet publish .\LocalRun.Agent\LocalRun.Agent.csproj -c Release -r win-x64 --se
 
 Options are listed with `LocalRun.Agent.exe --help`. `--endpoint off` retains an NDJSON export without attempting backend delivery. The default export root is `%ProgramData%\LocalRun\captures`.
 
-## Optional: process-injection visibility via Sysmon
+## Process injection: what the agent sees
 
-The native agent cannot see process injection (`CreateRemoteThread`, cross-process memory access) -- that requires the `Microsoft-Windows-Threat-Intelligence` ETW provider, which Windows gates to processes holding a Microsoft-signed ELAM ("Antimalware" Protected-Process-Light) relationship. This project does not implement or document a way around that gate; the same techniques used to bypass it are what real malware uses to blind EDR.
+Two ordinary ETW sources, available to any administrator, are used natively:
+
+- Kernel thread events name the process that created each thread. A thread created in another process is reported, except the first thread of a new process, which its parent always creates.
+- `Microsoft-Windows-Kernel-Audit-API-Calls` reports `OpenProcess`. Only successful opens of `lsass.exe` with memory-read access are kept. Microsoft does not document this provider, so a Windows update may change it.
+
+Both were written and unit-tested on Linux. They have not yet been checked against a real Windows capture.
+
+Memory writes, thread hijacking, and hollowing need the `Microsoft-Windows-Threat-Intelligence` provider, which Windows gates to processes holding a Microsoft-signed ELAM ("Antimalware" Protected-Process-Light) relationship. This project does not implement or document a way around that gate; the same techniques used to bypass it are what real malware uses to blind EDR.
+
+## Registry data and Windows logs
+
+Kernel ETW reports that a value was written, not what was written. For startup, Defender, firewall, UAC, and service values the agent reads the value back right after the write and marks it `data_read_back`. The agent also follows the Security, System, Defender, and WMI-Activity logs for the few records listed in `WindowsLogMapper.cs`. Those records do not name the responsible process.
+
+## Optional: more injection visibility via Sysmon
 
 Sysmon already holds that relationship and republishes what it sees through its own ordinary `Microsoft-Windows-Sysmon` ETW provider, which any admin process can read without special protection. If you install Sysmon in the analysis VM, export its log after capture and import the `.evtx` into LocalRun -- event IDs 8 (`CreateRemoteThread`), 10 (`ProcessAccess`), and 25 (`ProcessTampering`) are parsed into an `injection` telemetry category and feed the `SYSMON_REMOTE_THREAD` / `SYSMON_PROCESS_ACCESS_SENSITIVE` rules. This is optional, additive, and not part of native agent capture.
 

@@ -28,6 +28,8 @@ MAX_DESTINATIONS = 4
 COMMAND_NOTE = "Based on the command line. Whether the command succeeded is not recorded."
 OPEN_NOTE = "The capture shows the file being opened. It does not show what was copied from it."
 TRAFFIC_NOTE = "Connection details only. The content that was sent is not recorded."
+LOG_NOTE = "Taken from a Windows event log, which does not say which process made the change."
+REGISTRY_NOTE = "The capture shows the registry write but not the value that was written."
 PATTERN_NOTE = "This pattern fits file encryption, but the file contents were not checked."
 
 
@@ -39,7 +41,7 @@ class StoryStep:
     offset_label: str
     process_pid: int | None
     process_name: str
-    kind: str  # execution | persistence | credentials | network | file | impact | injection | spread | cleanup | yara
+    kind: str  # execution | persistence | defense | privilege | credentials | discovery | network | file | impact | injection | spread | cleanup | yara
     text: str  # everything after the process name
     severity: Severity
     techniques: list[dict[str, str]]
@@ -82,6 +84,7 @@ class _Beat:
     summary: tuple[str, Any] | None = None
     events: list[NormalizedEvent] | None = None  # default: events of the findings
     at: datetime | None = None
+    actor: str | None = None  # when a Windows log, not a process, is the witness
 
 
 # --------------------------------------------------------------------------- #
@@ -183,6 +186,11 @@ def _start(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
         text += ", shortly after the file was renamed"
     if "UNSIGNED_USER_EXEC" in rules:
         text += " (unsigned)"
+    decoy = next((str(item.evidence.get("file_name")) for item in items if item.rule_id == "DOUBLE_EXTENSION_EXEC"), None)
+    if decoy:
+        looks = decoy.rstrip(" _").rsplit(".", 2)[-2].strip(" _").upper()
+        own = decoy.lower() == ctx.name(pid).lower()
+        text += f"; its name makes it look like a {looks} file" if own else f" and opened {_short(decoy, 60)}, a script whose name makes it look like a {looks} file"
     return _Beat(
         text, "execution", events=ctx.of(items), at=start.timestamp if start else None,
         summary=("dropped", ctx.name(pid)) if created and pid != ctx.root_pid else None,
@@ -329,6 +337,106 @@ def _credentials(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
     return _Beat(f"read saved {browser} {_join(kinds)}", "credentials", techniques, OPEN_NOTE, summary=("credentials", (browser, kinds)), events=events)
 
 
+_BEHAVIOR_TEXT: dict[str, dict[str, str]] = {
+    "DEFENDER_DISABLED": {"command": "ran a command to turn off Microsoft Defender protection", "registry": "set a registry value that turns off Microsoft Defender protection ({value_name})", "log": "reported that real-time protection was turned off"},
+    "DEFENDER_EXCLUSION": {"command": "ran a command to exclude {excluded} from Microsoft Defender scans", "registry": "added “{value_name}” to the Microsoft Defender exclusions", "log": "reported a new scan exclusion: {excluded}"},
+    "FIREWALL_DISABLED": {"command": "ran a command to turn off Windows Firewall", "registry": "turned off a Windows Firewall profile in the registry"},
+    "EVENT_LOG_CLEARED": {"command": "ran a command to clear a Windows event log", "log": "recorded that the {log} event log was cleared"},
+    "RECOVERY_DISABLED": {"command": "ran a command to disable Windows backup or recovery"},
+    "UAC_BYPASS_REGISTRY": {"registry": "changed what a Windows program with automatic administrator rights will open"},
+    "WMI_PERSISTENCE": {"command": "ran a command to create a WMI event subscription", "log": "recorded a new permanent WMI event subscription"},
+    "USER_ACCOUNT_CREATED": {"command": "ran a command to add the user account “{account}”", "log": "recorded that the user account “{account}” was created"},
+    "USER_ACCOUNT_HIDDEN": {"command": "ran a command to hide a user account from the sign-in screen", "registry": "hid the user account “{account}” from the sign-in screen"},
+    "LSASS_DUMP": {"command": "ran a command to save the memory of lsass.exe, where Windows keeps sign-in secrets", "file": "created a memory dump file of lsass.exe ({file})"},
+}
+_BEHAVIOR_KIND = {
+    "RECOVERY_DISABLED": "impact", "UAC_BYPASS_REGISTRY": "privilege", "WMI_PERSISTENCE": "persistence", "USER_ACCOUNT_CREATED": "persistence",
+    "USER_ACCOUNT_HIDDEN": "persistence", "LSASS_DUMP": "credentials",
+}
+_BEHAVIOR_SUMMARY: dict[str, tuple[str, Any]] = {
+    "DEFENDER_DISABLED": ("major", "acted to turn off Microsoft Defender"), "DEFENDER_EXCLUSION": ("major", "added a Microsoft Defender exclusion"),
+    "FIREWALL_DISABLED": ("major", "acted to turn off Windows Firewall"), "EVENT_LOG_CLEARED": ("major", "cleared an event log"),
+    "RECOVERY_DISABLED": ("impact", "ran a command to disable Windows recovery"), "UAC_BYPASS_REGISTRY": ("major", "set up a way around the administrator prompt"),
+    "WMI_PERSISTENCE": ("autostart", 1), "USER_ACCOUNT_CREATED": ("major", "added a user account"), "USER_ACCOUNT_HIDDEN": ("major", "hid a user account"),
+    "LSASS_DUMP": ("private", "Windows sign-in secrets in lsass.exe"),
+}
+
+
+def _behavior(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    item = items[0]
+    rule, via = item.rule_id, str(item.evidence.get("via") or "command")
+    words = {key: _short(value, 60) for key, value in item.evidence.items() if isinstance(value, (str, int))}
+    text = _BEHAVIOR_TEXT[rule][via].format_map(defaultdict(lambda: "unknown", {**words, "file": _file(item.target)}))
+    note, actor = None, None
+    if via == "command":
+        note = COMMAND_NOTE
+        parent = ctx.parent_of(pid) if pid != ctx.root_pid else None
+        if parent: text += f", started by {ctx.name(parent.process_pid)}"
+    elif via == "log":
+        note, actor = LOG_NOTE, "Microsoft Defender" if rule.startswith("DEFENDER_") else "Windows"
+    elif via == "registry" and rule in {"DEFENDER_DISABLED", "USER_ACCOUNT_HIDDEN"} and item.evidence.get("data") is None:
+        note = REGISTRY_NOTE
+    summary = _BEHAVIOR_SUMMARY[rule]
+    if via == "command" and rule in {"DEFENDER_EXCLUSION", "EVENT_LOG_CLEARED", "USER_ACCOUNT_CREATED", "USER_ACCOUNT_HIDDEN"}:
+        did = {"DEFENDER_EXCLUSION": "add a Microsoft Defender exclusion", "EVENT_LOG_CLEARED": "clear an event log", "USER_ACCOUNT_CREATED": "add a user account", "USER_ACCOUNT_HIDDEN": "hide a user account"}[rule]
+        summary = (summary[0], f"ran a command to {did}")
+    elif via == "command" and rule == "LSASS_DUMP":
+        summary = ("major", "ran a command to save the memory of lsass.exe")
+    return _Beat(text, _BEHAVIOR_KIND.get(rule, "defense"), note=note, summary=summary, actor=actor)
+
+
+def _elevated(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    parent = _short(items[0].evidence.get("parent_name") or "a Windows program", 60)
+    return _Beat(
+        f"was started by {parent}, a Windows program that gets administrator rights without asking", "privilege",
+        note="The capture does not record whether administrator rights were granted.", summary=("major", "used a way around the administrator prompt"),
+    )
+
+
+def _private(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    item = items[0]
+    label, via = _short(item.evidence.get("app") or item.evidence.get("hive") or "", 40), item.evidence.get("via")
+    if item.rule_id == "SAM_HIVE_ACCESS":
+        hives = _join(sorted({str(row.evidence.get("hive")) for row in items}))
+        if via == "command":
+            return _Beat(f"ran a command to copy the {hives} registry {'hive' if len(items) == 1 else 'hives'}, used to recover Windows passwords", "credentials", note=COMMAND_NOTE, summary=("major", "ran a command to copy the Windows password database"))
+        return _Beat(f"opened the {hives} registry {'hive file' if len(items) == 1 else 'hive files'}, used to recover Windows passwords", "credentials",
+                     note="Windows normally keeps these files locked. The capture does not show whether opening them succeeded.", summary=("private", "the Windows password database"))
+    what = f"{label} wallet files" if item.rule_id == "WALLET_ACCESS" else f"{label} sign-in files"
+    return _Beat(f"read {what}", "credentials", note=OPEN_NOTE, summary=("apps", label))
+
+
+def _discover(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    evidence = items[0].evidence
+    commands = [str(value) for value in evidence.get("commands", [])]
+    shown = ", ".join(commands[:5]) + (f" and {len(commands) - 5} more" if len(commands) > 5 else "")
+    return _Beat(
+        f"ran {len(commands)} commands that describe the computer and its users within {max(1, round(float(evidence.get('seconds', 0))))} s ({shown})",
+        "discovery", summary=("looked", "looked up system and user details"),
+    )
+
+
+def _startup(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    return _Beat(f"put {_names([item.target for item in items])} in the Startup folder, so it opens at every sign-in", "persistence", summary=("autostart", 1))
+
+
+def _remote_tool(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    evidence = items[0].evidence
+    source = _short(evidence.get("source_name") or "a suspicious process", 60)
+    return _Beat(
+        f"started; it is the remote access tool {_short(evidence.get('tool'), 40)}, {'placed there' if evidence.get('created') else 'launched'} by {source}", "network",
+        note="The tool itself is legitimate software. It is listed because of the process that brought it.", summary=("major", f"started the remote access tool {_short(evidence.get('tool'), 40)}"),
+    )
+
+
+def _web_service(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
+    evidence = items[0].evidence
+    host, text = _short(evidence.get("host"), 80), evidence.get("description")
+    if evidence.get("via") == "command":
+        return _Beat(f"was given a command that uses {host}, {text}", "network", note=COMMAND_NOTE, indicators=[host], summary=("connected", []))
+    return _Beat(f"looked up the address of {host}, {text}", "network", note="Only the host name is recorded, not the page or account.", indicators=[host], summary=("connected", []))
+
+
 def _endpoint(event: NormalizedEvent) -> str:
     return event.dst_ip or event.domain or "an unknown address"
 
@@ -349,6 +457,8 @@ def _network(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
         indicators += [value for value in (event.domain, event.dst_ip) if value]
     verb = "connected to" if connects else "sent data to" if any(event.action == "send" for event in traffic) else "received data from"
     targets = list(labels.values())
+    service = next((item for item in items if item.rule_id == "WEB_SERVICE_CONTACT"), None)
+    if service and len(targets) == 1: targets = [f"{service.evidence.get('description')} at {targets[0]}"]
     if len(targets) > MAX_DESTINATIONS:
         text = f"{verb} {len(targets)} addresses, including {_join(targets[:2])}"
     else:
@@ -364,7 +474,7 @@ def _network(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
             indicators.append(str(lookup))
     egress = next((item for item in items if item.rule_id == "CRED_STORE_ACCESS_THEN_EGRESS" and first.id in item.event_ids), None)
     if egress:
-        text += f", {round(float(egress.evidence.get('seconds_after_access', 0)))} s after reading browser data"
+        text += f", {round(float(egress.evidence.get('seconds_after_access', 0)))} s after reading saved sign-in data"
     names = list(dict.fromkeys(event.domain or _endpoint(event) for event in traffic))
     evidence = [event for event in events if event.category in {"network", "dns"}]
     return _Beat(text, "network", note=TRAFFIC_NOTE, indicators=list(dict.fromkeys(indicators)), summary=("connected", names), events=evidence, at=first.timestamp)
@@ -381,12 +491,14 @@ def _inject(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
     detail = items[0].evidence
     target = _file(str(detail.get("target_image") or items[0].target or "another process"))
     text = []
+    if "PROCESS_TAMPERING" in _rules(items):
+        return _Beat("no longer matches its program file in memory, which happens when its code is replaced", "injection", ["T1055.012"], "Seen through an imported Sysmon log.", summary=("process", target))
     if "SYSMON_REMOTE_THREAD" in _rules(items): text.append(f"started a thread inside {target}")
     if "SYSMON_PROCESS_ACCESS_SENSITIVE" in _rules(items): text.append(f"opened {target} with permission to read its memory")
     lsass = target.lower() == "lsass.exe"
     return _Beat(
         _join(text), "credentials" if lsass else "injection", ["T1003.001"] if lsass else ["T1055"],
-        "Seen through an imported Sysmon log. What was read or written is not recorded.", summary=("process", target),
+        "What was read or written is not recorded.", summary=("process", target),
     )
 
 
@@ -438,14 +550,21 @@ def _yara(ctx: _Context, pid: int | None, items: list[Finding]) -> _Beat:
 
 _Builder = Callable[[_Context, "int | None", list[Finding]], _Beat]
 _BEATS: dict[str, tuple[_Builder, tuple[str, ...]]] = {
-    "start": (_start, ("PROC_TEMP_EXEC", "PROC_APPDATA_EXEC", "PROC_USER_WRITABLE_EXEC", "UNSIGNED_USER_EXEC", "FILE_DROP_EXECUTED", "FILE_RENAME_EXECUTED", "DOWNLOAD_DROP_EXECUTE", "SYSTEM_NAME_MASQUERADE")),
+    "start": (_start, ("PROC_TEMP_EXEC", "PROC_APPDATA_EXEC", "PROC_USER_WRITABLE_EXEC", "UNSIGNED_USER_EXEC", "FILE_DROP_EXECUTED", "FILE_RENAME_EXECUTED", "DOWNLOAD_DROP_EXECUTE", "SYSTEM_NAME_MASQUERADE", "DOUBLE_EXTENSION_EXEC")),
     "command": (_command, (
         "SHADOW_COPY_DELETE", "REG_TOOL_RUNKEY", "DOWNLOAD_TOOL_EXEC", "ATTRIB_HIDE", "LOLBIN_MSHTA", "LOLBIN_REGSVR32", "LOLBIN_RUNDLL32",
         "POWERSHELL_ENCODED", "POWERSHELL_OBFUSCATED", "POWERSHELL_HIDDEN", "SCRIPT_HOST_EXEC", "CMD_CHAINING",
         "OFFICE_SHELL_CHILD", "BROWSER_SHELL_CHILD", "SERVICE_INTERACTIVE_CHILD", "NETWORK_PROCESS_SHELL_CHILD",
     )),
     "remote_control": (_remote_control, ("RECURRING_NETWORK_COMMAND_PATTERN",)),
-    "drop": (_drop, ("FILE_TEMP_DROP", "FILE_APPDATA_DROP", "FILE_TEMP_DLL", "SCRIPT_CREATED")),
+    "drop": (_drop, ("FILE_TEMP_DROP", "FILE_APPDATA_DROP", "FILE_TEMP_DLL", "SCRIPT_CREATED", "DOUBLE_EXTENSION_FILE")),
+    "behavior": (_behavior, tuple(_BEHAVIOR_TEXT)),
+    "elevated": (_elevated, ("UAC_BYPASS_LAUNCH",)),
+    "discover": (_discover, ("DISCOVERY_BURST",)),
+    "startup": (_startup, ("STARTUP_FOLDER_DROP",)),
+    "private": (_private, ("APP_SESSION_ACCESS", "WALLET_ACCESS", "SAM_HIVE_ACCESS")),
+    "remote_tool": (_remote_tool, ("REMOTE_ACCESS_TOOL_INSTALLED",)),
+    "web_service": (_web_service, ("WEB_SERVICE_CONTACT",)),
     "persist": (_persist, ("REG_PERSISTENCE",)),
     "service": (_service, ("SERVICE_CREATED",)),
     "task": (_task, ("TASK_CREATED",)),
@@ -455,7 +574,7 @@ _BEATS: dict[str, tuple[_Builder, tuple[str, ...]]] = {
         "DNS_NETWORK_CORRELATION", "CRED_STORE_ACCESS_THEN_EGRESS", "REGULAR_BEACON_INTERVAL",
     )),
     "lookups": (_lookups, ("REPEATED_DNS",)),
-    "inject": (_inject, ("SYSMON_REMOTE_THREAD", "SYSMON_PROCESS_ACCESS_SENSITIVE")),
+    "inject": (_inject, ("SYSMON_REMOTE_THREAD", "SYSMON_PROCESS_ACCESS_SENSITIVE", "PROCESS_TAMPERING")),
     "spread": (_spread, ("SELF_REPLICATION", "REMOVABLE_DRIVE_WRITE", "NETWORK_SHARE_SPREAD", "AUTORUN_INF_DROP")),
     "infect": (_infect, ("EXISTING_EXECUTABLE_MODIFIED",)),
     "mass": (_mass, ("MASS_FILE_MODIFICATION", "EXTENSION_FUNNELING", "HIGH_ENTROPY_REWRITE")),
@@ -486,6 +605,14 @@ def _group(ctx: _Context, findings: list[Finding]) -> dict[tuple[int | None, str
             enumerations.append(item)
         elif beat == "credentials":
             groups[(pid, beat, _browser(item.target))].append(item)
+        elif beat == "behavior":
+            groups[(pid, beat, f"{item.rule_id}|{item.evidence.get('via')}|{target if item.evidence.get('via') != 'command' else ''}")].append(item)
+        elif beat == "private":
+            groups[(pid, beat, f"{item.rule_id}|{'' if item.rule_id == 'SAM_HIVE_ACCESS' else item.evidence.get('app')}")].append(item)
+        elif beat == "web_service" and item.evidence.get("connected"):
+            for event in ctx.of([item]):
+                if event.category == "network" and event.protocol != "dns":
+                    groups[(pid, "network", f"{_endpoint(event)}|{event.dst_port}")].append(item)
         elif beat == "network":
             traffic = [event for event in ctx.of([item]) if event.category == "network" and event.protocol != "dns" and event.process_pid == pid]
             for key in {f"{_endpoint(event)}|{event.dst_port}" for event in traffic}:
@@ -495,7 +622,7 @@ def _group(ctx: _Context, findings: list[Finding]) -> dict[tuple[int | None, str
             groups[(parent.process_pid if parent else pid, beat, "")].append(item)
         elif beat == "inject":
             groups[(pid, beat, str(item.evidence.get("target_pid") or target))].append(item)
-        elif beat in {"persist", "service", "task", "spread", "cleanup"}:
+        elif beat in {"persist", "service", "task", "spread", "cleanup", "startup"}:
             groups[(pid, beat, target)].append(item)
         elif beat == "yara":
             groups[(pid, beat, str(item.evidence.get("rule")))].append(item)
@@ -552,19 +679,27 @@ def _headline(ctx: _Context, told: list[tuple[StoryStep, _Beat]], event_total: i
     if facts["dropped"]:
         names = list(dict.fromkeys(facts["dropped"]))
         did.append(f"dropped and ran {_join(names) if len(names) <= 2 else f'{len(names)} programs'}")
+    did += [str(value) for value in facts["major"]]
     if facts["autostart"]:
         count = len(facts["autostart"])
         did.append("added an autostart entry" if count == 1 else f"added {count} autostart entries")
-    did += [str(value) for value in facts["command"]]
+    if len(did) < 2: did += [str(value) for value in facts["command"]]
     if facts["created"] and not did: did.append(f"created {_plural(sum(facts['created']), 'program or script file')}")
-    clauses = list(dict.fromkeys(did))[:2]
+    if facts["looked"] and len(did) < 2: did += facts["looked"]
+    clauses = list(dict.fromkeys(did))[:3]
 
     if facts["credentials"]:
         browsers = list(dict.fromkeys(browser for browser, _kinds in facts["credentials"]))
         # Only claim what was read from every browser named; the steps carry the rest.
         shared = set.intersection(*(set(kinds) for _browser_name, kinds in facts["credentials"]))
         kinds = [kind for kind in _STORE_ORDER if kind in shared and (kind != "encryption key" or len(shared) == 1)]
-        clauses.append(f"read saved {_join(browsers)} {_join(kinds) or 'data'}")
+        apps = list(dict.fromkeys(facts["apps"]))
+        clauses.append(f"read saved {_join(browsers)} {_join(kinds) or 'data'}" + (f" plus {_join(apps)} data" if apps else ""))
+    elif facts["apps"]:
+        clauses.append(f"read {_join(facts['apps'])} data")
+    if facts["private"]:
+        labels = list(dict.fromkeys(facts["private"]))
+        clauses.append(f"read {_join(labels) if len(labels) <= 3 else f'{_join(labels[:2])} and {len(labels) - 2} other private stores'}")
     if facts["process"]:
         clauses.append(f"accessed {_join(facts['process'][:2])}")
     indicators: list[str] = []
@@ -616,7 +751,7 @@ def build_story(
     for at, _order, key, items, beat, evidence in drafts:
         techniques = list(beat.techniques)
         if key[1] not in {"persist", "credentials", "inject", "yara"}:
-            techniques += [value for item in items for value in RULE_TECHNIQUES[item.rule_id]]
+            techniques += [value for item in items for value in item.evidence.get("techniques") or RULE_TECHNIQUES[item.rule_id] if value in TECHNIQUES]
             if "T1059.007" in techniques: techniques = [value for value in techniques if value != "T1059.005"]
             # A specific technique makes its generic neighbor redundant.
             if any(value.startswith("T1059.") for value in techniques): techniques = [value for value in techniques if value != "T1059"]
@@ -625,7 +760,7 @@ def build_story(
         told.append((StoryStep(
             id=stable_id("step", *key), timestamp=at, offset_seconds=round(offset, 3),
             offset_label=("-" if offset <= -1 else "") + _offset(abs(offset)),
-            process_pid=pid, process_name=ctx.name(pid, items[0].process_name), kind=beat.kind, text=beat.text,
+            process_pid=pid, process_name=beat.actor or ctx.name(pid, items[0].process_name), kind=beat.kind, text=beat.text,
             severity=max((item.severity for item in items), key=lambda value: SEVERITY_ORDER[value]),
             techniques=[TECHNIQUES[value].as_dict() for value in dict.fromkeys(techniques)],
             finding_ids=list(dict.fromkeys(item.id for item in items)),

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from localrun.db import SessionLocal
 from localrun.detection import analyze
+from localrun.detection.behaviors import BEHAVIOR_SPECS
 from localrun.detection.correlations import CORRELATION_SPECS
 from localrun.detection.mitre import RULE_TECHNIQUES, TECHNIQUES
 from localrun.detection.reporting import build_report, render_markdown
@@ -16,7 +17,7 @@ from localrun.seed import stealer_demo_events
 
 from test_detection import benign_events, create_analysis, event, suspicious_events
 
-ALL_RULES = set(SPECS) | set(CORRELATION_SPECS) | {"YARA_MATCH"}
+ALL_RULES = set(SPECS) | set(BEHAVIOR_SPECS) | set(CORRELATION_SPECS) | {"YARA_MATCH"}
 
 
 def result_for(name: str, rows, root_pid: int | None = None):
@@ -50,14 +51,23 @@ def test_stealer_demo_reads_as_a_story():
         "00:06 padhelper.exe ran from AppData, 2 s after powershell.exe created it",
         "00:08 padhelper.exe set itself to start when the user signs in (Run key “GamepadBridge”)",
         "00:09 padhelper.exe registered the scheduled task “GamepadBridgeUpdate”",
+        "00:09 powershell.exe ran a command to exclude C:\\Users\\labuser\\AppData\\Roaming\\GamepadBridge from Microsoft Defender scans, started by padhelper.exe",
+        "00:10 padhelper.exe ran 5 commands that describe the computer and its users within 1 s (whoami, systeminfo, ipconfig, tasklist, net user)",
         "00:12 padhelper.exe read saved Chrome passwords, cookies, and encryption key",
         "00:13 padhelper.exe read saved Firefox passwords and encryption key",
-        "00:17 padhelper.exe connected to gamepad-update.invalid (203.0.113.50:8443) 6 times, about every 10 s, 3 s after reading browser data",
+        "00:14 padhelper.exe read Discord sign-in files",
+        "00:14 padhelper.exe read Telegram sign-in files",
+        "00:14 padhelper.exe read Steam sign-in files",
+        "00:15 padhelper.exe read MetaMask wallet files",
+        "00:17 padhelper.exe connected to gamepad-update.invalid (203.0.113.50:8443) 6 times, about every 10 s, 2 s after reading saved sign-in data",
+        "01:11 padhelper.exe connected to the Telegram bot service at api.telegram.org (203.0.113.60:443)",
         "01:15 padhelper.exe deleted GamepadBridgeSetup.exe 75 s after it started",
     ]
     assert story.headline == (
-        "GamepadBridgeSetup.exe and the processes it started dropped and ran padhelper.exe, added 2 autostart entries, "
-        "read saved Chrome and Firefox passwords, and connected to gamepad-update.invalid."
+        "GamepadBridgeSetup.exe and the processes it started dropped and ran padhelper.exe, "
+        "ran a command to add a Microsoft Defender exclusion, added 2 autostart entries, "
+        "read saved Chrome and Firefox passwords plus Discord, Telegram, Steam, and MetaMask data, "
+        "and connected to gamepad-update.invalid and api.telegram.org."
     )
     assert all(step.techniques for step in story.steps)
 
@@ -82,7 +92,7 @@ def test_matrix_contains_only_observed_techniques():
     in_steps = {item["id"] for step in story.steps for item in step.techniques}
     in_matrix = {item["id"] for column in story.matrix for item in column["techniques"]}
     assert in_matrix == in_steps
-    assert [column["tactic"] for column in story.matrix] == ["Execution", "Persistence", "Stealth", "Credential Access", "Command and Control"]
+    assert [column["tactic"] for column in story.matrix] == ["Execution", "Persistence", "Stealth", "Defense Impairment", "Credential Access", "Discovery", "Collection", "Command and Control"]
     step_ids = {step.id for step in story.steps}
     assert all(set(item["step_ids"]) <= step_ids for column in story.matrix for item in column["techniques"])
 

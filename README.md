@@ -13,7 +13,7 @@ LocalRun is a solid self-hosted sandbox for the common commodity-malware categor
 - **Malware family / config-extractor intelligence.** Detection output is behavioral categories (`rat`, `stealer`, `ransomware`, `worm`, `trojan_downloader`), not family attribution (e.g. "this is RedLine v1.3"). There is no database of prior samples behind it.
 - **Interactive live VM access, TLS decrypt, or memory dump download.** Possible future work; not implemented today.
 
-Process-injection and keylogging/screen-capture visibility is a real architectural ceiling, not a missing rule: the native ETW pipeline cannot see it without a Microsoft-signed ELAM driver relationship, and this project will not implement or document a way around that check — the same techniques used to bypass it are what real malware uses to blind EDR. The closest native equivalent is importing a Sysmon capture, which surfaces `CreateRemoteThread`/`ProcessAccess`/`ProcessTampering` events as an `injection` telemetry category; it depends on the analyst running Sysmon in the guest and importing the resulting `.evtx`, and is not part of native agent capture.
+Process injection is only partly visible, and keylogging and screen capture are not visible at all. The agent reports threads created in other processes and successful memory-read opens of LSASS. Memory writes, thread hijacking, and hollowing need an ETW provider that Windows reserves for Microsoft-signed ELAM drivers, and this project will not implement or document a way around that check: the same techniques are what real malware uses to blind EDR. Importing a Sysmon capture adds its `CreateRemoteThread`, `ProcessAccess`, and `ProcessTampering` events. The native parts were written and unit-tested on Linux and have not yet been checked against a real Windows capture.
 
 ## Architecture
 
@@ -48,7 +48,8 @@ Procmon, Autoruns, Regshot, Sysmon, FakeNet-NG, Wireshark, and tshark are not re
 | Network | Kernel ETW | TCP/UDP connect, send, receive, local/remote endpoints |
 | DNS | DNS Client ETW | Query names |
 | Images/DLLs | Kernel ETW | Image loads where available |
-| Process injection | Sysmon import only | `CreateRemoteThread`, `ProcessAccess`, `ProcessTampering` (Sysmon event IDs 8/10/25) as an `injection` category; requires importing a Sysmon `.evtx` from the guest, not part of native agent capture |
+| Process injection | Kernel ETW threads, process-audit ETW, Sysmon import | Threads created in another process and LSASS memory reads natively. `ProcessTampering` (Sysmon event ID 25) and other process access (8, 10) need an imported Sysmon `.evtx` |
+| Windows logs | Security, System, Defender, WMI-Activity | Cleared logs, new users, Defender switched off or given exclusions, permanent WMI subscriptions. These records do not name the responsible process |
 
 Every native event includes an event ID, session ID, UTC timestamp, category, action, relevant process and target fields, and structured metadata.
 
@@ -82,6 +83,25 @@ The Overview opens with a short story of the capture: one summary sentence, then
 
 Steps carry [MITRE ATT&CK](https://attack.mitre.org/) techniques (Enterprise 20.2, `detection/mitre.py`), and the matrix shows only the techniques seen. Findings that match no technique on their own say so. A connection after reading browser data is not labelled Exfiltration, because the capture does not show what was sent.
 
+### Behavior detections
+
+`backend/localrun/detection/behaviors.py` covers the behaviors below. Each rule has an ATT&CK technique, a malicious test, and an ordinary-use test in `backend/tests/test_behaviors.py`.
+
+| Behavior | Evidence used | Not reported, or not known |
+| --- | --- | --- |
+| Defender turned off or given an exclusion; firewall turned off | Commands, registry values, Defender log (5001, 5007, 5010, 5012) | Reading settings, turning protection on |
+| Event log cleared; backups or recovery disabled | Commands, Security 1102, System 104 | Whether the command succeeded, unless Windows logged it |
+| UAC bypass (`ms-settings`, `mscfile`, fodhelper, eventvwr) | Registry handler, unexpected child of an auto-elevating program | Whether rights were granted |
+| LSASS memory; SAM, SECURITY, SYSTEM hives | Commands, dump file names, native or Sysmon process access, file opens | Whether opening a locked hive succeeded |
+| Discord, Telegram, Steam sign-in files; crypto wallets | File opens by anything but the owning app | What was copied |
+| Discovery burst | Four different commands within 60 s from one origin | Commands typed by a person at a prompt |
+| Startup folder, WMI subscription, new or hidden user | File, command, registry, Security 4720, WMI-Activity 5861 | Windows' own SCM subscription |
+| Remote access tools | Only when a process with high-severity findings created or started one | Tools the user opened or installed |
+| Telegram bot API, Discord, paste sites, tunnels | Host name, or a URL on the command line | Browsers and the service's own app; the page, webhook, or content |
+| Double extension (`fatura.pdf.exe`); process injection | File names; native remote threads, Sysmon 8, 10, 25 | Memory written without a new thread is not visible natively |
+
+Windows Update, service registration, Microsoft Edge and OneDrive updates, and Windows' own scheduled tasks are kept as background observations. A service or task that appears after the sample starts stays visible, even when a genuine Windows process wrote it.
+
 ### Normal Windows processes
 
 Verified Windows processes are left out of the story and hidden in the lists, behind an "N normal Windows processes hidden · Show" row. Raw events are never deleted. The name alone never decides (`detection/windows_noise.py`):
@@ -90,7 +110,7 @@ Verified Windows processes are left out of the story and hidden in the lists, be
 - the parent, when recorded, must be the expected one and must itself be verified;
 - a signature, when recorded, must not contradict this. Windows files signed through a catalog can be reported as unsigned, so for well-known files path and parent can be enough. Core files such as `svchost.exe` are rejected if reported unsigned, and files that are not on the list need a valid Microsoft signature and a verified parent.
 
-These are never hidden: anything the sample started (including `powershell`, `cmd`, `rundll32`, `mshta`, `schtasks`), command interpreters, a process with a finding, a process that was injected into or loaded a module from a user-writable folder, and a file written during the capture. Injection is only visible with a Sysmon import.
+These are never hidden: anything the sample started (including `powershell`, `cmd`, `rundll32`, `mshta`, `schtasks`), command interpreters, a process with a finding, a process that was injected into or loaded a module from a user-writable folder, and a file written during the capture. The agent reports threads created in other processes and reads of LSASS memory; other injection methods need a Sysmon import.
 
 ## Process-centric investigation model
 
@@ -202,7 +222,7 @@ The agent never launches a sample itself.
 
 A synthetic infostealer case (`DEMO: fake controller app`) is created on first start. It is hand-written telemetry with reserved addresses; no sample is included or needed.
 
-**Recording view** in the header enlarges the dashboard and masks user names, host names, IPs, domains, and hashes for screen capture. Masking is best effort: check the footage before publishing. The Events CSV and the Markdown report downloaded from this view are masked too, but the Sigma export is not.
+**Recording view** in the header enlarges the dashboard and masks user names, host names, IPs, domains, and hashes for screen capture. Masking is best effort: check the footage before publishing. The Events CSV, Markdown report, and Sigma rules downloaded from this view are masked too. Masked Sigma rules are for showing, not for detection: a masked value no longer matches.
 
 ## Buffering and offline export
 

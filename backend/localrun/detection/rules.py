@@ -48,8 +48,8 @@ BROWSER_STORE_FAMILIES: dict[str, dict[str, Any]] = {
     "chromium": {
         # msedgewebview2 is Edge's own engine embedded into other apps (e.g. WinRAR's
         # UI); it owns its EBWebView profile the same way chrome.exe owns User Data.
-        "processes": {"chrome", "msedge", "msedgewebview2", "brave", "opera"},
-        "path_fragments": ("\\user data\\", "\\ebwebview\\"),
+        "processes": {"chrome", "msedge", "msedgewebview2", "brave", "opera", "vivaldi", "chromium"},
+        "path_fragments": ("\\user data\\", "\\ebwebview\\", "\\opera software\\"),
         "files": {"login data", "login data for account", "cookies", "local state", "web data"},
     },
     "firefox": {
@@ -98,6 +98,11 @@ def _browser_family_for_target(path: str, filename: str) -> str | None:
     for family, info in BROWSER_STORE_FAMILIES.items():
         if any(fragment in lowered for fragment in info["path_fragments"]):
             return family
+    # Discord, Slack, VS Code, and every other Electron app keep files with the same
+    # names in their own folders. With a directory that is no browser's, it is not
+    # browser data; the stores that matter are listed in private_stores.
+    if "\\" in lowered.replace("/", "\\"):
+        return None
     # ETW sometimes reports only a file name with no directory. A missing directory
     # is absent evidence, not evidence of an unexpected owner -- fall back to the
     # filename's family so a path-less Cookies open by Chrome is still recognized
@@ -173,8 +178,8 @@ SPECS = {
     "NETWORK_PROCESS_SHELL_CHILD": _spec("NETWORK_PROCESS_SHELL_CHILD", "Network-connected process spawned a shell", "A process with an active network connection, that is not a browser or Office application, created a command or script interpreter.", "high", 36, "process"),
     "RECURRING_NETWORK_COMMAND_PATTERN": _spec("RECURRING_NETWORK_COMMAND_PATTERN", "Recurring network-triggered shell spawn", "Inbound network data was repeatedly followed by the same process spawning a shell, consistent with remote command-and-control.", "high", 40, "network"),
     "REGULAR_BEACON_INTERVAL": _spec("REGULAR_BEACON_INTERVAL", "Regular network beacon interval", "A process connected to the same destination repeatedly at a strikingly regular interval. A sandbox run is too short to fully confirm beaconing; treat this as corroborating evidence only, never a standalone verdict driver.", "low", 10, "network"),
-    "SYSMON_REMOTE_THREAD": _spec("SYSMON_REMOTE_THREAD", "Remote thread created in another process", "A process created a thread inside a different process, a common process-injection technique. Requires an imported Sysmon capture (event ID 8).", "high", 50, "injection"),
-    "SYSMON_PROCESS_ACCESS_SENSITIVE": _spec("SYSMON_PROCESS_ACCESS_SENSITIVE", "High-risk handle opened to another process", "A process opened another process with memory-read access, consistent with credential dumping or injection reconnaissance. Requires an imported Sysmon capture (event ID 10).", "high", 52, "injection"),
+    "SYSMON_REMOTE_THREAD": _spec("SYSMON_REMOTE_THREAD", "Remote thread created in another process", "A process created a thread inside a different process, a common process-injection technique.", "high", 50, "injection"),
+    "SYSMON_PROCESS_ACCESS_SENSITIVE": _spec("SYSMON_PROCESS_ACCESS_SENSITIVE", "High-risk handle opened to another process", "A process opened another process with memory-read access, consistent with credential dumping or injection reconnaissance.", "high", 52, "injection"),
     "SELF_REPLICATION": _spec("SELF_REPLICATION", "Sample copied itself to a new location", "A file matching the analyzed sample's own SHA-256 hash was written to a different path, consistent with self-replicating malware.", "high", 55, "file"),
     "REMOVABLE_DRIVE_WRITE": _spec("REMOVABLE_DRIVE_WRITE", "Executable written to a removable drive", "An executable was written to a drive letter never seen hosting an installed process during this analysis, consistent with spreading via removable media.", "high", 34, "file"),
     "NETWORK_SHARE_SPREAD": _spec("NETWORK_SHARE_SPREAD", "Executable written to a network share", "An executable was written to a UNC network share path, consistent with spreading across a network.", "high", 34, "file"),
@@ -392,6 +397,11 @@ def persistence_kind(target: str, value_name: str | None = None) -> str | None:
     return None
 
 
+def _is_uac_key(target: str | None) -> bool:
+    from .behaviors import is_uac_hijack_key  # reported there as a UAC bypass, not as startup
+    return is_uac_hijack_key(target)
+
+
 def collapse_findings(findings: list[Finding]) -> list[Finding]:
     """Aggregate repeated observations into one explainable finding."""
     semantic_rules = {"FILE_TEMP_DLL", "FILE_TEMP_RUNTIME_DLL", "FIRST_SEEN_DESTINATION", "PROCESS_QUICK_NETWORK", "DNS_NETWORK_CORRELATION"}
@@ -538,7 +548,9 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             filename = PureWindowsPath(event.target or "").name.lower()
             target_family = _browser_family_for_target(event.target or "", filename)
             accessing_family = _browser_family_for_process(name)
-            if accessing_family and accessing_family == target_family:
+            if target_family is None and _path(event).count("\\"):
+                pass  # not a browser store; private_stores covers other apps
+            elif accessing_family and accessing_family == target_family:
                 pass  # the owning browser reading its own store is never a finding
             elif _strip_exe(name) in CRED_ACCESS_ALLOWLIST:
                 pass  # explicit allow-list of sync/profile-migration helpers
@@ -558,7 +570,8 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
                 elif event.action == "process_access" and _is_high_risk_process_access(detail.get("granted_access")):
                     findings.append(finding(SPECS["SYSMON_PROCESS_ACCESS_SENSITIVE"], event, evidence=detail))
         elif event.category in {"registry", "persistence"} and event.action in {"create", "modify", "set", "enabled"}:
-            if kind := persistence_kind(event.target or "", _registry_value_name(event)):
+            kind = persistence_kind(event.target or "", _registry_value_name(event))
+            if kind and not _is_uac_key(event.target):
                 findings.append(finding(SPECS["REG_PERSISTENCE"], event, evidence={"classification": kind, "detail": event.detail}))
         elif event.category == "service" and event.action == "create":
             findings.append(finding(SPECS["SERVICE_CREATED"], event, evidence={"detail": event.detail, "image_path": event.target}))
