@@ -50,7 +50,7 @@ class RootProcessUpdate(BaseModel):
 
 class LabContextImport(BaseModel):
     schema_: Literal["localrun.lab-context/v1"] = Field(alias="schema")
-    environment_type: Literal["hyper-v", "vmware", "virtualbox", "physical", "unknown"] = "unknown"
+    environment_type: Literal["hyper-v", "vmware", "virtualbox", "qemu", "physical", "unknown"] = "unknown"
     hostname: str | None = None
     os_name: str | None = None
     os_build: str | None = None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
@@ -97,3 +98,35 @@ class AgentEventReceipt(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     session_id: Mapped[str] = mapped_column(String(36), index=True)
     event_uid: Mapped[str] = mapped_column(String(64))
+
+
+class SandboxRun(Base):
+    __tablename__ = "sandbox_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))  # analysis or self_test
+    state: Mapped[str] = mapped_column(String(20), index=True)
+    session_id: Mapped[str] = mapped_column(String(36))
+    analysis_id: Mapped[int | None] = mapped_column(ForeignKey("analyses.id", ondelete="SET NULL"), index=True)
+    file_name: Mapped[str | None] = mapped_column(String(200))
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    size: Mapped[int | None] = mapped_column(Integer)
+    duration: Mapped[int] = mapped_column(Integer, default=0)
+    boot_id: Mapped[str] = mapped_column(String(64))
+    isolation_json: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    def as_dict(self) -> dict:
+        def moment(value: datetime | None) -> datetime | None:
+            return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value  # SQLite drops the zone
+        return {
+            "id": self.id, "kind": self.kind, "state": self.state, "analysis_id": self.analysis_id,
+            "file_name": self.file_name, "sha256": self.sha256, "size": self.size, "duration": self.duration,
+            "isolation": json.loads(self.isolation_json) if self.isolation_json else [], "error": self.error,
+            "created_at": moment(self.created_at), "started_at": moment(self.started_at),
+            "deadline_at": moment(self.deadline_at), "finished_at": moment(self.finished_at),
+        }
