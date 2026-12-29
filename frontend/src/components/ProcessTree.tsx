@@ -11,7 +11,7 @@ import type {
   ProcessProfileSummary,
   RootProcess,
 } from "../types";
-import { VerdictBadge, baseName } from "../ui";
+import { VerdictBadge, WindowsHiddenRow, baseName } from "../ui";
 
 interface TreeProps {
   profiles: ProcessProfileSummary[];
@@ -20,6 +20,8 @@ interface TreeProps {
   selectedPid: number | null;
   onSelect: (pid: number | null) => void;
   onMarkSample: (pid: number) => void;
+  showWindows: boolean;
+  onToggleWindows: () => void;
   variant?: "full" | "compact";
 }
 
@@ -55,6 +57,8 @@ function synthesize(process: Process): ProcessProfileSummary {
     relevant: true,
     relevance_reasons: ["awaiting first analysis pass"],
     display_class: "active",
+    windows_normal: false,
+    windows_basis: null,
     finding_count: 0,
     background_finding_count: 0,
     first_activity: process.timestamp,
@@ -71,6 +75,8 @@ export default function ProcessTreePanel({
   selectedPid,
   onSelect,
   onMarkSample,
+  showWindows,
+  onToggleWindows,
   variant = "full",
 }: TreeProps) {
   const [showTrusted, setShowTrusted] = useState(false);
@@ -113,7 +119,9 @@ export default function ProcessTreePanel({
     const keep = new Set<number>();
     merged.forEach((profile) => {
       const cls = profile.display_class;
-      if (
+      if (profile.windows_normal) {
+        if (showWindows) keep.add(profile.pid);
+      } else if (
         RELEVANT_CLASSES.has(cls) ||
         (cls === "trusted" && showTrusted) ||
         (cls === "background" && showBackground)
@@ -126,12 +134,13 @@ export default function ProcessTreePanel({
       const guard = new Set<number>();
       while (parent && byPid.has(parent) && !guard.has(parent)) {
         guard.add(parent);
-        keep.add(parent);
-        parent = byPid.get(parent)?.ppid;
+        const node = byPid.get(parent)!;
+        if (showWindows || !node.windows_normal) keep.add(parent);
+        parent = node.ppid;
       }
     });
     return keep;
-  }, [merged, byPid, showTrusted, showBackground]);
+  }, [merged, byPid, showTrusted, showBackground, showWindows]);
 
   // Auto-collapse branches whose entire subtree is trusted/background noise.
   useEffect(() => {
@@ -191,8 +200,9 @@ export default function ProcessTreePanel({
 
   const hiddenCount = merged.length - visiblePids.size;
   const trustedCount = merged.filter(
-    (item) => item.display_class === "trusted",
+    (item) => item.display_class === "trusted" && !item.windows_normal,
   ).length;
+  const windowsCount = merged.filter((item) => item.windows_normal).length;
   const backgroundCount = merged.filter(
     (item) => item.display_class === "background",
   ).length;
@@ -214,7 +224,7 @@ export default function ProcessTreePanel({
         <button
           className={showTrusted ? "active" : ""}
           onClick={() => setShowTrusted((value) => !value)}
-          title="Show contextually trusted system/browser noise"
+          title="Show other contextually trusted processes, such as browser helpers"
         >
           Trusted ({trustedCount})
         </button>
@@ -226,9 +236,10 @@ export default function ProcessTreePanel({
           Background ({backgroundCount})
         </button>
         <button
-          className={showTrusted && showBackground ? "active" : ""}
+          className={showTrusted && showBackground && showWindows ? "active" : ""}
           onClick={() => {
-            const all = !(showTrusted && showBackground);
+            const all = !(showTrusted && showBackground && showWindows);
+            if (all !== showWindows) onToggleWindows();
             setShowTrusted(all);
             setShowBackground(all);
           }}
@@ -253,6 +264,7 @@ export default function ProcessTreePanel({
           const persistenceCount = counters.persistence_events || 0;
           const dim = !(
             RELEVANT_CLASSES.has(profile.display_class) ||
+            (profile.windows_normal && showWindows) ||
             (profile.display_class === "trusted" && showTrusted) ||
             (profile.display_class === "background" && showBackground)
           );
@@ -370,6 +382,11 @@ export default function ProcessTreePanel({
           </div>
         )}
       </div>
+      <WindowsHiddenRow
+        count={windowsCount}
+        showing={showWindows}
+        onToggle={onToggleWindows}
+      />
     </div>
   );
 }

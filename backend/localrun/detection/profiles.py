@@ -218,6 +218,8 @@ class ProcessProfile:
     relevant: bool = False
     relevance_reasons: list[str] = field(default_factory=list)
     display_class: str = "background"  # sample | suspicious | active | trusted | background
+    windows_normal: bool = False  # verified ordinary Windows process, see windows_noise.py
+    windows_basis: dict[str, str] | None = None
     finding_count: int = 0
     background_finding_count: int = 0
     first_activity: datetime | None = None
@@ -237,7 +239,7 @@ class ProcessProfile:
         "state", "parent_name", "children", "counters", "score", "severity", "verdict",
         "trust_score", "signed", "signature_valid", "publisher", "signer_subject", "sha256",
         "sample_tree", "is_root", "interpreter", "tags", "signatures", "yara", "relevant", "relevance_reasons",
-        "display_class", "finding_count", "background_finding_count", "first_activity", "last_activity",
+        "display_class", "windows_normal", "windows_basis", "finding_count", "background_finding_count", "first_activity", "last_activity",
     )
 
     def as_summary(self) -> dict[str, Any]:
@@ -312,6 +314,7 @@ def build_process_profiles(
     sample_pids: set[int],
     root_pid: int | None,
     yara_matches: list[dict[str, Any]] | None = None,
+    normal_windows: dict[int, dict[str, str]] | None = None,
 ) -> list[ProcessProfile]:
     builders: dict[int, _Builder] = {}
     starts: dict[int, NormalizedEvent] = {}
@@ -547,6 +550,8 @@ def build_process_profiles(
         profile.finding_ids = [finding.id for finding in sorted(pid_findings, key=lambda value: -value.score)[:50]]
         profile.sample_tree = pid in sample_pids
         profile.is_root = pid == root_pid
+        profile.windows_basis = (normal_windows or {}).get(pid)
+        profile.windows_normal = profile.windows_basis is not None
         profile.interpreter = (profile.name or "").lower() in COMMAND_INTERPRETERS
         profile.tags = derive_command_tags(profile.name, profile.command_line)
         profile.signatures = command_signatures(profile.tags)
@@ -675,7 +680,7 @@ def _classify(profiles: list[ProcessProfile], trust: dict[int, ProcessTrust]) ->
             profile.display_class = "sample"
         elif profile.verdict in {"suspicious", "malicious"}:
             profile.display_class = "suspicious"
-        elif trusted_noise:
+        elif trusted_noise or profile.windows_normal:
             profile.display_class = "trusted"
         elif profile.relevant:
             profile.display_class = "active"

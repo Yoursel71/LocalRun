@@ -1,6 +1,6 @@
 import { maskForRecording } from "./recording";
 import { useState } from "react";
-import { Check, Clipboard } from "lucide-react";
+import { Check, Clipboard, ShieldCheck } from "lucide-react";
 import type { Event, ProcessVerdict, Severity } from "./types";
 
 export const tones: Record<string, string> = {
@@ -112,6 +112,32 @@ export function VerdictBadge({
   );
 }
 
+export function WindowsHiddenRow({
+  count,
+  showing,
+  onToggle,
+  boxed,
+}: {
+  count: number;
+  showing: boolean;
+  onToggle: () => void;
+  boxed?: boolean;
+}) {
+  if (!count) return null;
+  return (
+    <div className={`windows-row${boxed ? " boxed" : ""}`}>
+      <ShieldCheck size={13} />
+      <span title="Checked by full path, parent process, and signature when available. Raw events are kept.">
+        {count} normal Windows process{count === 1 ? "" : "es"}{" "}
+        {showing ? "shown" : "hidden"}
+      </span>
+      <button aria-expanded={showing} onClick={onToggle}>
+        {showing ? "Hide" : "Show"}
+      </button>
+    </div>
+  );
+}
+
 export function CopyButton({ value, label }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -129,10 +155,16 @@ export function CopyButton({ value, label }: { value: string; label?: string }) 
   );
 }
 
-export async function downloadFile(url: string, fallbackName: string) {
+export async function downloadFile(
+  url: string,
+  fallbackName: string,
+  transform?: (text: string) => string,
+) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-  const blob = await response.blob();
+  const blob = transform
+    ? new Blob([transform(await response.text())], { type: "text/markdown" })
+    : await response.blob();
   const disposition = response.headers.get("content-disposition") || "";
   const match = disposition.match(/filename="?([^"]+)"?/);
   const link = document.createElement("a");

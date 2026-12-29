@@ -164,6 +164,56 @@ export interface TriageResponse {
   yara_matches: YaraMatch[];
   yara_status: YaraStatus;
   category_signals: CategorySignal[];
+  story: Story;
+}
+
+export type StoryKind =
+  | "execution"
+  | "persistence"
+  | "credentials"
+  | "network"
+  | "file"
+  | "impact"
+  | "injection"
+  | "spread"
+  | "cleanup"
+  | "yara";
+
+export interface MitreTechnique {
+  id: string;
+  name: string;
+  tactic: string;
+  tactic_id: string;
+}
+
+export interface StoryStep {
+  id: string;
+  timestamp: string;
+  offset_label: string;
+  process_pid: number | null;
+  process_name: string;
+  kind: StoryKind;
+  text: string;
+  sentence: string;
+  severity: Severity;
+  techniques: MitreTechnique[];
+  finding_ids: string[];
+  event_ids: number[];
+  event_count: number;
+  sample_tree: boolean;
+  note: string | null;
+}
+
+export interface Story {
+  headline: string;
+  steps: StoryStep[];
+  omitted_steps: number;
+  matrix: {
+    tactic_id: string;
+    tactic: string;
+    techniques: (MitreTechnique & { severity: Severity; step_ids: string[] })[];
+  }[];
+  normal_windows_count: number;
 }
 
 export type MalwareCategory =
@@ -335,6 +385,8 @@ export interface ProcessProfileSummary {
   relevant: boolean;
   relevance_reasons: string[];
   display_class: DisplayClass;
+  windows_normal: boolean;
+  windows_basis: { location: string; parent: string; signature: string } | null;
   finding_count: number;
   background_finding_count: number;
   first_activity: string | null;
