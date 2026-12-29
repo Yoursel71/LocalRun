@@ -205,7 +205,9 @@ def finding(spec: RuleSpec, event: NormalizedEvent, *, target: str | None = None
 
 
 def _path(event: NormalizedEvent) -> str:
-    return ((event.process_path if event.category == "process" else event.target) or "").lower()
+    path = ((event.process_path if event.category == "process" else event.target) or "").lower()
+    # Windows accepts either separator; every rule below matches on backslashes.
+    return path.replace("/", "\\") if event.category in {"process", "file", "image"} else path
 
 
 def _command(event: NormalizedEvent) -> str:

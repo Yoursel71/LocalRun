@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import json
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from ..schemas import EventCreate
 from .common import parse_hashes
@@ -26,7 +26,7 @@ def parse_autoruns_csv(path: Path) -> list[EventCreate]:
             ).replace("SHA-1", "SHA1").replace("SHA-256", "SHA256"))
             events.append(EventCreate(
                 timestamp=datetime.now(timezone.utc), source="autoruns", category=category, action="enabled" if (row.get("Enabled") or "Yes").lower() not in {"no", "false"} else "disabled",
-                process_name=Path(image).name if image else None, process_path=image,
+                process_name=PureWindowsPath(image).name if image else None, process_path=image,
                 target=" · ".join(part for part in (row.get("Entry Location"), entry) if part),
                 detail=" · ".join(part for part in (row.get("Description"), row.get("Signer"), row.get("Company")) if part) or None,
                 raw_json=json.dumps(row, ensure_ascii=False), **hashes,

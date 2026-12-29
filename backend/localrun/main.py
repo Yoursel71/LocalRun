@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import os
 import json
 import shutil
@@ -11,9 +13,9 @@ from threading import RLock
 from time import monotonic, perf_counter
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -69,6 +71,31 @@ app.add_middleware(
 )
 
 
+def _is_local_client(host: str | None) -> bool:
+    if host is None:  # unix socket
+        return True
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped or address).is_loopback
+
+
+@app.middleware("http")
+async def restrict_remote_clients(request: Request, call_next):
+    """The analysis VM reaches this server, so anything running in it does too.
+
+    Remote clients may only use the token-protected agent endpoints. Without this a
+    sample could read, relabel, or poison the operator's analyses.
+    """
+    allow_remote = os.getenv("LOCALRUN_ALLOW_REMOTE_UI", "").lower() in {"1", "true", "yes", "on"}
+    host = request.client.host if request.client else None
+    if not allow_remote and not _is_local_client(host) and not request.url.path.startswith("/api/agent/"):
+        return JSONResponse({"detail": "The dashboard is only available on the LocalRun host. Set LOCALRUN_ALLOW_REMOTE_UI=1 to override."}, status_code=403)
+    return await call_next(request)
+
+
 def get_db():
     with SessionLocal() as db:
         yield db
@@ -77,9 +104,13 @@ def get_db():
 Db = Annotated[Session, Depends(get_db)]
 
 
-def require_agent_token(x_localrun_token: Annotated[str | None, Header()] = None) -> None:
+def require_agent_token(request: Request, x_localrun_token: Annotated[str | None, Header()] = None) -> None:
     expected = os.getenv("LOCALRUN_AGENT_TOKEN")
-    if expected and x_localrun_token != expected:
+    if not expected:
+        if _is_local_client(request.client.host if request.client else None):
+            return
+        raise HTTPException(401, "Set LOCALRUN_AGENT_TOKEN on the host before accepting remote agents")
+    if not hmac.compare_digest((x_localrun_token or "").encode(), expected.encode()):
         raise HTTPException(401, "Invalid agent token")
 
 
@@ -525,10 +556,22 @@ def processes(analysis_id: int, db: Db):
 
 
 frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def resolve_static(root: Path, requested: str) -> Path | None:
+    """Map a URL path to a file inside root; absolute and ../ paths never escape it."""
+    try:
+        candidate = (root / requested).resolve()
+        if candidate.is_relative_to(root.resolve()) and candidate.is_file():
+            return candidate
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 if frontend_dist.exists():
     app.mount("/assets", StaticFiles(directory=frontend_dist / "assets"), name="assets")
 
     @app.get("/{path:path}")
     def spa(path: str):
-        candidate = frontend_dist / path
-        return FileResponse(candidate if candidate.is_file() else frontend_dist / "index.html")
+        return FileResponse(resolve_static(frontend_dist, path) or frontend_dist / "index.html")

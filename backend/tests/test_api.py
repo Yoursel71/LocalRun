@@ -46,7 +46,7 @@ def test_rejects_unknown_lab_context_schema():
 def test_native_agent_session_ingest_and_deduplicate():
     session_id = str(uuid4())
     now = datetime.now(timezone.utc).isoformat()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         started = client.post("/api/agent/sessions", json={
             "session_id": session_id, "hostname": "LAB-WIN11",
             "agent_version": "0.1.0", "started_at": now,

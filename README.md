@@ -138,6 +138,8 @@ $env:LOCALRUN_AGENT_TOKEN = "replace-with-a-lab-only-token"
 .venv\Scripts\uvicorn localrun.main:app --host 0.0.0.0 --port 8000
 ```
 
+Clients other than the host itself can only reach the token-protected `/api/agent/*` endpoints, so software in the VM cannot read or edit analyses. Open the dashboard on the host; set `LOCALRUN_ALLOW_REMOTE_UI=1` only if you need it from another trusted machine.
+
 Allow TCP port `8000` only on the isolated Hyper-V/lab network. Do not expose this development server to the internet. API documentation is available at `http://localhost:8000/docs`.
 
 Optional local YARA scanning can be enabled with `pip install -e ".[dev,yara]"`. Built-in rules are defensive combination rules; no community rules are downloaded. Set `LOCALRUN_YARA_RULE_DIR` to load additional local `.yar`/`.yara` files. A broken external rule is reported and does not stop analysis.

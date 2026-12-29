@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from Evtx.Evtx import Evtx
 
@@ -25,7 +25,7 @@ def event_from_xml(xml: str) -> EventCreate | None:
         timestamp=parse_timestamp(timestamp),
         source="sysmon",
         process_pid=as_int(data.get("ProcessId")),
-        process_name=Path(data.get("Image", "")).name or None,
+        process_name=PureWindowsPath(data.get("Image", "")).name or None,
         process_path=data.get("Image") or None,
         raw_json=json.dumps({"event_id": event_id, **data}, ensure_ascii=False),
     )
@@ -98,7 +98,7 @@ def event_from_xml(xml: str) -> EventCreate | None:
             **{
                 **base,
                 "process_pid": as_int(data.get("SourceProcessId")),
-                "process_name": Path(source_image or "").name or None,
+                "process_name": PureWindowsPath(source_image or "").name or None,
                 "process_path": source_image or None,
             },
             category="injection",
