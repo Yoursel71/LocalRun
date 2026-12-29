@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from localrun.db import SessionLocal
 from localrun.detection import analyze
 from localrun.main import app
-from localrun.models import NormalizedEvent, SandboxRun
+from localrun.models import Analysis, NormalizedEvent, SandboxRun
 from localrun.schemas import EventCreate
 from localrun.service import store_analysis
 from localrun.yara import engine as yara_module
@@ -840,3 +840,15 @@ def test_system_pid4_credential_store_access_is_not_flagged():
         result = analyze(db, analysis_id)
     rules = {item.rule_id for item in result.findings} | {item.rule_id for item in result.suppressed_findings}
     assert not any(rule_id.startswith("CRED_") for rule_id in rules)
+
+
+def test_a_reused_pid_does_not_replace_the_opened_file():
+    runner = event(0, "process", "create", pid=100, name="LocalRun.Runner.exe", path=r"C:\Program Files\LocalRun\LocalRun.Runner.exe", target="LocalRun.Runner.exe")
+    earlier = event(1, "process", "create", pid=896, ppid=600, name="dllhost.exe", path=r"C:\Windows\System32\dllhost.exe", target="dllhost.exe")
+    sample = event(2, "process", "create", pid=897, ppid=100, name="sample.exe", path=r"C:\Users\lab\Downloads\sample.exe", target="sample.exe")
+    later = event(9, "process", "create", pid=898, ppid=600, name="updater.exe", path=r"C:\Program Files\Updater\updater.exe", target="updater.exe")
+    analysis_id = create_analysis("reused-pid", [runner, earlier, sample, later])
+    with SessionLocal() as db:
+        db.get(Analysis, analysis_id).root_process_pid = 896  # all that the runner knows
+        db.commit()
+        assert analyze(db, analysis_id).root_process["name"] == "sample.exe"

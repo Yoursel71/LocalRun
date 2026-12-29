@@ -161,6 +161,11 @@ def _ioc_rows(
 def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust: dict[int, Any], windows_pids: set[int]) -> tuple[dict[str, Any] | None, set[int]]:
     starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     root_pid = explicit_pid if explicit_pid in starts else None
+    if explicit_pid and explicit_pid % 4 == 0:
+        # The agent numbers a later owner of the same PID +1, +2, +3. The sandbox runner knows
+        # only the PID; the process that it started itself is the one it means.
+        opened = (pid for pid in range(explicit_pid, explicit_pid + 4) if pid in starts and (parent := starts.get(starts[pid].process_ppid)) and (parent.process_name or "").lower() == "localrun.runner.exe")
+        root_pid = next(opened, root_pid)
     inferred = False
     if root_pid is None:
         candidates = []

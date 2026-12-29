@@ -25,6 +25,7 @@ internal sealed class EtwCollector : IDisposable
     private readonly ImagePathWait pathWait = new(TimeSpan.FromSeconds(2));
     private readonly SandboxRunner runner = SandboxRunner.Find();
     private readonly RegistryKeyNames keyNames = new();
+    private readonly ProcessNumbers numbers = new();
     private readonly StaleFileNames fileNames = new();
     private readonly RepeatFilter registryRepeats = new(TimeSpan.FromSeconds(10));
     private readonly RepeatFilter dnsRepeats = new(TimeSpan.FromSeconds(5));
@@ -121,7 +122,7 @@ internal sealed class EtwCollector : IDisposable
             if (client == ownProcessId || (client is { } asking && (runner.Is(asking) || dnsRepeats.IsRepeat(asking, domain, Timestamp(data))))) return;
             Publish(new TelemetryEvent
             {
-                Timestamp = Timestamp(data), Category = "dns", Action = "query", ProcessId = client,
+                Timestamp = Timestamp(data), Category = "dns", Action = "query", ProcessId = numbers.Of(client),
                 ProcessName = client is { } known && processNames.TryGetValue(known, out var name) ? name : data.ProcessName, Domain = domain.Trim().TrimEnd('.'),
                 Metadata = new() { ["event_name"] = data.EventName, ["event_id"] = data.ID }
             });
@@ -160,9 +161,9 @@ internal sealed class EtwCollector : IDisposable
         var targetName = processNames.GetValueOrDefault(target) ?? (target == lsassPid ? "lsass.exe" : null);
         Publish(new TelemetryEvent
         {
-            Timestamp = Timestamp(data), Category = "injection", Action = action, ProcessId = source,
+            Timestamp = Timestamp(data), Category = "injection", Action = action, ProcessId = numbers.Of(source),
             ProcessName = processNames.GetValueOrDefault(source), Path = targetName ?? $"pid:{target}",
-            Metadata = new() { ["target_pid"] = target, ["target_image"] = targetName, ["granted_access"] = access, ["etw_event"] = data.EventName }
+            Metadata = new() { ["target_pid"] = numbers.Of(target), ["target_image"] = targetName, ["granted_access"] = access, ["etw_event"] = data.EventName }
         });
     }
 
@@ -211,6 +212,7 @@ internal sealed class EtwCollector : IDisposable
         {
             if (action == "create")
             {
+                numbers.Started(current);
                 if (name is not null) processNames[current] = name;
                 // The rundown lists processes that already have their threads.
                 if (!data.EventName.Contains("DCStart", StringComparison.OrdinalIgnoreCase)) remoteThreads.ProcessStarted(current);
@@ -228,13 +230,17 @@ internal sealed class EtwCollector : IDisposable
         var item = new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "process", Action = action,
-            ProcessId = pid, ParentProcessId = Integer(data, "ParentID", "ParentProcessID"),
+            ProcessId = numbers.Of(pid), ParentProcessId = numbers.Of(Integer(data, "ParentID", "ParentProcessID")),
             ProcessName = name, CommandLine = Text(data, "CommandLine"), Path = path,
             Metadata = new() { ["etw_event"] = data.EventName, ["path_resolved"] = resolvedPath }
         };
         if (action == "create" && pid is > 4 && ProcessPathResolver.NeedsResolution(path)) PublishProcess(pathWait.Hold(pid.Value, item));
         else PublishProcess(item);
-        if (action == "terminate" && pid is not null) ProcessPathResolver.Forget(pid.Value);
+        if (action == "terminate" && pid is not null)
+        {
+            ProcessPathResolver.Forget(pid.Value);
+            numbers.Ended(pid.Value);
+        }
     }
 
     private void PublishProcess(TelemetryEvent? item)
@@ -252,10 +258,10 @@ internal sealed class EtwCollector : IDisposable
         Publish(new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "file", Action = action,
-            ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, Path = path,
+            ProcessId = numbers.Of(ValidPid(data.ProcessID)), ProcessName = data.ProcessName, Path = path,
             Metadata = new() { ["etw_event"] = data.EventName }
         });
-        if (action == "create" && IsExecutable(path)) _ = HashWhenReadyAsync(path, data.ProcessID, data.ProcessName);
+        if (action == "create" && IsExecutable(path)) _ = HashWhenReadyAsync(path, numbers.Of(data.ProcessID), data.ProcessName);
     }
 
     /// <summary>
@@ -289,7 +295,7 @@ internal sealed class EtwCollector : IDisposable
         var item = new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "registry", Action = action,
-            ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, RegistryKey = key,
+            ProcessId = numbers.Of(ValidPid(data.ProcessID)), ProcessName = data.ProcessName, RegistryKey = key,
             Metadata = new() { ["value_name"] = valueName, ["etw_event"] = eventName }
         };
         if (action == "modify" && RegistryValueReader.TryRead(key, valueName) is { } written)
@@ -305,7 +311,7 @@ internal sealed class EtwCollector : IDisposable
     private void EmitNetwork(TraceEvent data, string protocol, string action) => Publish(new TelemetryEvent
     {
         Timestamp = Timestamp(data), Category = "network", Action = action,
-        ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, Protocol = protocol,
+        ProcessId = numbers.Of(ValidPid(data.ProcessID)), ProcessName = data.ProcessName, Protocol = protocol,
         LocalIp = Address(data, "saddr", "SourceAddress"), LocalPort = Integer(data, "sport", "SourcePort"),
         RemoteIp = Address(data, "daddr", "DestAddress"), RemotePort = Integer(data, "dport", "DestPort"),
         Metadata = new() { ["etw_event"] = data.EventName }
@@ -318,7 +324,7 @@ internal sealed class EtwCollector : IDisposable
         PublishProcess(pathWait.ImageLoaded(data.ProcessID, path));
         Publish(new TelemetryEvent
         {
-            Timestamp = Timestamp(data), Category = "image", Action = "load", ProcessId = ValidPid(data.ProcessID),
+            Timestamp = Timestamp(data), Category = "image", Action = "load", ProcessId = numbers.Of(ValidPid(data.ProcessID)),
             ProcessName = data.ProcessName, Path = path, Metadata = new() { ["etw_event"] = data.EventName }
         });
     }
