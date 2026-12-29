@@ -22,6 +22,7 @@ internal sealed class EtwCollector : IDisposable
     private readonly OncePerProcess sensitiveOpens = new();
     private readonly OncePerProcess injections = new();
     private readonly RemoteThreadFilter remoteThreads = new();
+    private readonly ImagePathWait pathWait = new(TimeSpan.FromSeconds(2));
     private readonly SandboxRunner runner = SandboxRunner.Find();
     private readonly RegistryKeyNames keyNames = new();
     private readonly RepeatFilter registryRepeats = new(TimeSpan.FromSeconds(10));
@@ -210,6 +211,7 @@ internal sealed class EtwCollector : IDisposable
             }
             else
             {
+                PublishProcess(pathWait.Release(current));
                 processNames.TryRemove(current, out _);
                 runner.Ended(current);
                 remoteThreads.ProcessEnded(current);
@@ -217,16 +219,24 @@ internal sealed class EtwCollector : IDisposable
                 injections.Forget(current);
             }
         }
-        Publish(new TelemetryEvent
+        var item = new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "process", Action = action,
             ProcessId = pid, ParentProcessId = Integer(data, "ParentID", "ParentProcessID"),
             ProcessName = name, CommandLine = Text(data, "CommandLine"), Path = path,
             Metadata = new() { ["etw_event"] = data.EventName, ["path_resolved"] = resolvedPath }
-        });
+        };
+        if (action == "create" && pid is > 4 && ProcessPathResolver.NeedsResolution(path)) PublishProcess(pathWait.Hold(pid.Value, item));
+        else PublishProcess(item);
         if (action == "terminate" && pid is not null) ProcessPathResolver.Forget(pid.Value);
-        if (action == "create" && pid is not null && !string.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path))
-            _ = EnrichProcessAsync(path, pid.Value, name);
+    }
+
+    private void PublishProcess(TelemetryEvent? item)
+    {
+        if (item is null) return;
+        Publish(item);
+        if (item.Action == "create" && item.ProcessId is { } pid && !string.IsNullOrWhiteSpace(item.Path) && Path.IsPathRooted(item.Path))
+            _ = EnrichProcessAsync(item.Path, pid, item.ProcessName);
     }
 
     private void EmitFile(TraceEvent data, string action)
@@ -282,7 +292,8 @@ internal sealed class EtwCollector : IDisposable
             item.Metadata["data_read_back"] = true;
         }
         Publish(item);
-        if (IsPersistenceKey(key, valueName)) Publish(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
+        // "create" is also what the kernel calls opening a key that exists; nothing starts without a value.
+        if (action != "create" && IsPersistenceKey(key, valueName)) Publish(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
     }
 
     private void EmitNetwork(TraceEvent data, string protocol, string action) => Publish(new TelemetryEvent
@@ -298,6 +309,7 @@ internal sealed class EtwCollector : IDisposable
     {
         var path = Text(data, "FileName", "ImageFileName");
         if (string.IsNullOrWhiteSpace(path)) return;
+        PublishProcess(pathWait.ImageLoaded(data.ProcessID, path));
         Publish(new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "image", Action = "load", ProcessId = ValidPid(data.ProcessID),
@@ -360,13 +372,16 @@ internal sealed class EtwCollector : IDisposable
 
     private async Task MonitorTelemetryAsync(CancellationToken token)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        var ticks = 0;
         var started = Stopwatch.StartNew();
         var selfCheckComplete = false;
         try
         {
             while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
             {
+                foreach (var late in pathWait.Overdue(DateTimeOffset.UtcNow)) PublishProcess(late);
+                if (++ticks % 3 != 0) continue;
                 var snapshot = counters.Snapshot();
                 Console.WriteLine($"[telemetry] process={snapshot.Process} file={snapshot.File} registry={snapshot.Registry} network={snapshot.Network} dns={snapshot.Dns} image={snapshot.Image} persistence={snapshot.Persistence}");
                 if (selfCheckComplete || started.Elapsed < TimeSpan.FromSeconds(10)) continue;
@@ -420,6 +435,7 @@ internal sealed class EtwCollector : IDisposable
         session?.Dispose();
         try { processingTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
         try { diagnosticsTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        foreach (var late in pathWait.Overdue(DateTimeOffset.MaxValue)) PublishProcess(late);
         diagnosticsCancellation?.Dispose();
     }
 }

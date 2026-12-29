@@ -368,6 +368,15 @@ def _registry_value_name(event: NormalizedEvent) -> str | None:
     return str(value).strip() if value is not None else None
 
 
+def event_persistence_kind(event: NormalizedEvent) -> str | None:
+    """Kernel ETW calls opening an existing key "create" too, and Windows opens Run keys at
+    every sign-in. Such an event has no value, and without one nothing starts."""
+    value = _registry_value_name(event)
+    if event.action == "create" and not value and "registry/create" in (event.detail or "").lower():
+        return None
+    return persistence_kind(event.target or "", value)
+
+
 def persistence_kind(target: str, value_name: str | None = None) -> str | None:
     """Classify specific persistence values without flagging whole registry subtrees."""
     path = "\\" + target.strip().replace("/", "\\").strip("\\").lower()
@@ -570,7 +579,7 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
                 elif event.action == "process_access" and _is_high_risk_process_access(detail.get("granted_access")):
                     findings.append(finding(SPECS["SYSMON_PROCESS_ACCESS_SENSITIVE"], event, evidence=detail))
         elif event.category in {"registry", "persistence"} and event.action in {"create", "modify", "set", "enabled"}:
-            kind = persistence_kind(event.target or "", _registry_value_name(event))
+            kind = event_persistence_kind(event)
             if kind and not _is_uac_key(event.target):
                 findings.append(finding(SPECS["REG_PERSISTENCE"], event, evidence={"classification": kind, "detail": event.detail}))
         elif event.category == "service" and event.action == "create":

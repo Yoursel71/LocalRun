@@ -17,7 +17,7 @@ from typing import Any
 from ..models import NormalizedEvent
 from .baseline import ProcessTrust, is_protected_windows_path, is_user_writable, metadata as event_metadata
 from .models import Finding, ProcessRisk
-from .rules import HIGH_INTEREST_EXTENSIONS, persistence_kind
+from .rules import HIGH_INTEREST_EXTENSIONS, event_persistence_kind
 from .scoring import severity_for_score
 
 MAX_FILES = 400
@@ -407,7 +407,7 @@ def build_process_profiles(
             if operation == "CreateKey": item.count("registry_created")
             elif operation == "SetValue": item.count("registry_set")
             else: item.count("registry_deleted")
-            kind = persistence_kind(key, value_name)
+            kind = event_persistence_kind(event)
             if kind:
                 row.persistence = kind
                 if row.count == 1:

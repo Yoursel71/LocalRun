@@ -19,7 +19,7 @@ from .classification import CategorySignal, classify_categories
 from .correlations import build_chains, correlate
 from .models import BehaviorChain, Finding, ProcessRisk, Verdict
 from .profiles import ProcessProfile, build_process_profiles
-from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, persistence_kind, stable_id
+from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, event_persistence_kind, stable_id
 from .scoring import SEVERITY_ORDER, score_processes, score_verdict, severity_for_score
 from .story import Story, build_story
 from .windows_noise import normal_windows_processes, suppress_windows_housekeeping
@@ -143,7 +143,7 @@ def _ioc_rows(
         if event.dst_port: add("port", event.dst_port, event)
         if event.category == "process" and event.action == "create" and event.process_path and any(event.process_path.lower().endswith(ext) for ext in HIGH_INTEREST_EXTENSIONS):
             add("executable_path", event.process_path, event)
-        if event.category in {"registry", "persistence"} and event.target and persistence_kind(event.target):
+        if event.category in {"registry", "persistence"} and event.target and event_persistence_kind(event):
             add("registry_key", event.target, event)
     result = []
     yara_by_hash: dict[str, list[dict[str, Any]]] = {}

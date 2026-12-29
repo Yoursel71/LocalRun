@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi.testclient import TestClient
 
 from localrun.db import SessionLocal
@@ -177,3 +179,57 @@ def test_onedrive_look_alikes_are_not_excused():
         _id, result = result_for(f"noise-onedrive-{index}", idle_windows() + [process(10, 1000, 750, "OneDrive.exe", where, detail)])
         assert not profiles(result)[1000].windows_normal
         assert "PROC_APPDATA_EXEC" in {item.rule_id for item in result.findings}
+
+
+ONEDRIVE = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\OneDrive.exe"
+
+
+def onedrive_with(library: str, *before) -> set[str]:
+    rows = idle_windows() + [*before, process(10, 1000, 750, "OneDrive.exe", ONEDRIVE), event(11, "image", "load", pid=1000, name="OneDrive", target=library)]
+    _id, result = result_for("noise-onedrive-library", rows)
+    return {item.rule_id for item in result.findings}
+
+
+def test_onedrive_may_load_its_own_libraries_but_not_planted_ones():
+    own = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\26.1.0.1\FileSyncClient.dll"  # seen in a real Windows 11
+    assert not onedrive_with(own)
+    assert "PROC_APPDATA_EXEC" in onedrive_with(r"C:\Users\lab\AppData\Local\Temp\version.dll")
+    planted = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\version.dll"
+    assert "PROC_APPDATA_EXEC" in onedrive_with(planted, event(9, "file", "create", pid=750, name="explorer", target=planted))
+
+
+def test_store_app_registration_is_quiet_even_while_a_sample_runs():
+    sample = process(10, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)
+    def written(key: str, pid: int, name: str) -> set[str]:
+        row = event(12, "registry", "modify", pid=pid, name=name, target=rf"\REGISTRY\USER\S-1-5-21-1-2-3-1000_CLASSES\{key}\SHELL\OPEN\COMMAND", detail='{"value_name":"DelegateExecute"}')
+        _id, result = result_for("noise-appx", idle_windows() + [sample, row])
+        return {item.rule_id for item in result.findings if item.process_pid == pid}
+    store = "APPXWS790R9W5RBB9W3P8P4QB2N97S5H6PC3"
+    assert "REG_PERSISTENCE" not in written(store, 600, "svchost")
+    assert "REG_PERSISTENCE" in written(store, 1000, "sample")
+    assert "REG_PERSISTENCE" in written("txtfile", 600, "svchost")
+
+
+def test_kernel_threads_in_memory_compression_are_not_injection():
+    def thread(target: int, name: str): return event(12, "injection", "remote_thread", pid=1000, name="sample.exe", target=name, detail=json.dumps({"target_pid": target, "target_image": name}))
+    compression = event(.2, "process", "create", pid=90, ppid=4, name="MemCompression", path="MemCompression")
+    sample = process(10, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)
+    def found(*rows) -> set[str]:
+        _id, result = result_for("noise-memcompression", idle_windows() + [compression, sample, *rows])
+        return {item.rule_id for item in result.findings}
+    assert "SYSMON_REMOTE_THREAD" not in found(thread(90, "MemCompression"))
+    assert "SYSMON_REMOTE_THREAD" in found(thread(750, "explorer.exe"))
+    # The name alone excuses nothing: this one was started by the sample from a real file.
+    fake = process(11, 95, 1000, "MemCompression", r"C:\Users\lab\MemCompression", NO_EMBEDDED)
+    assert "SYSMON_REMOTE_THREAD" in found(fake, thread(95, "MemCompression"))
+
+
+def test_opening_a_run_key_is_not_an_autostart_entry():
+    key = r"\REGISTRY\MACHINE\Software\Microsoft\Windows\CurrentVersion\Run"
+    sample = process(10, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)
+    opened = [event(12, category, "create", pid=1000, name="sample", target=key, detail='{"value_name":"","etw_event":"Registry/Create"}') for category in ("registry", "persistence")]
+    _id, result = result_for("noise-run-opened", idle_windows() + [sample, *opened])
+    assert "REG_PERSISTENCE" not in {item.rule_id for item in result.findings}
+    written = event(13, "registry", "modify", pid=1000, name="sample", target=key, detail='{"value_name":"x","etw_event":"Registry/SetValue"}')
+    _id, result = result_for("noise-run-written", idle_windows() + [sample, *opened, written])
+    assert "REG_PERSISTENCE" in {item.rule_id for item in result.findings}
