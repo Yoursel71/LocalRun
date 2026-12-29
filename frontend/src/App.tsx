@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   TerminalSquare,
+  Video,
   X,
 } from "lucide-react";
 import type {
@@ -64,6 +65,7 @@ import {
   targetOf,
   tones,
 } from "./ui";
+import { isRecording, setRecording } from "./recording";
 import ProcessTreePanel from "./components/ProcessTree";
 import ProcessDetailsPanel from "./components/ProcessDetails";
 import {
@@ -175,7 +177,8 @@ export default function App() {
   const deferredQuery = useDeferredValue(query),
     [selectedEvent, setSelectedEvent] = useState<Event | null>(null),
     [caseOpen, setCaseOpen] = useState(false),
-    [exportOpen, setExportOpen] = useState(false);
+    [exportOpen, setExportOpen] = useState(false),
+    [recording, setRecordingState] = useState(isRecording);
   const [loading, setLoading] = useState(true),
     [uploading, setUploading] = useState(false),
     [error, setError] = useState(""),
@@ -416,6 +419,35 @@ export default function App() {
     } finally {
       event.target.value = "";
     }
+  }
+  function toggleRecording() {
+    const next = !recording;
+    setRecording(next);
+    setRecordingState(next);
+    // Drop everything already on screen: it was loaded under the other mode.
+    setEvents([]);
+    setFindings([]);
+    setChains([]);
+    setProfiles([]);
+    setProcesses([]);
+    setIocs([]);
+    setSuppressed([]);
+    setYaraMatches([]);
+    setLab(null);
+    setAnalyses([]);
+    setVerdict(null);
+    setRootProcess(null);
+    setProcessPid(null);
+    setSelectedEvent(null);
+    setQuery("");
+    eventAnalysis.current = null;
+    fetchJSON<Analysis[]>(`${API}/analyses`)
+      .then(setAnalyses)
+      .catch((e) => setError(e.message));
+    setEventReload((value) => value + 1);
+    setSummaryReload((value) => value + 1);
+    setLabReload((value) => value + 1);
+    setTriageReload((value) => value + 1);
   }
   function exportCSV() {
     const cells = (values: unknown[]) =>
@@ -814,6 +846,14 @@ export default function App() {
             )}
           </div>
           <div className="header-actions">
+            <button
+              className={`quiet-button${recording ? " recording-on" : ""}`}
+              aria-pressed={recording}
+              title="Larger text; masks user names, IPs, domains, host names and hashes"
+              onClick={toggleRecording}
+            >
+              <Video size={15} /> {recording ? "Recording view on" : "Recording view"}
+            </button>
             <label className="search">
               <Search size={15} />
               <input
@@ -1078,7 +1118,10 @@ function VerdictPanel({
       <div
         className="score-ring"
         style={
-          { "--score": `${verdict.score * 3.6}deg` } as React.CSSProperties
+          {
+            "--score": `${verdict.score * 3.6}deg`,
+            "--ring": verdict.score >= 70 ? "#e5534b" : verdict.score >= 35 ? "#e5a94f" : "#42a6f5",
+          } as React.CSSProperties
         }
       >
         <strong>{verdict.score}</strong>

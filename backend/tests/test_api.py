@@ -76,3 +76,14 @@ def test_native_agent_session_ingest_and_deduplicate():
         assert client.get(f"/api/analyses/{analysis_id}/lab-context").json()["safety"]["agent_version"] == "0.1.0"
         stopped = client.post(f"/api/agent/sessions/{session_id}/stop", json={"stopped_at": now})
         assert stopped.json()["status"] == "stopped"
+
+
+def test_stealer_demo_tells_the_whole_story_once():
+    with TestClient(app) as client:
+        client.post("/api/demo")
+        demos = [item for item in client.get("/api/analyses").json() if item["name"].startswith("DEMO:")]
+        assert len(demos) == 1
+        triage = client.get(f"/api/analyses/{demos[0]['id']}/triage").json()
+        assert triage["verdict"]["severity"] == "critical"
+        assert triage["root_process"]["name"] == "GamepadBridgeSetup.exe"
+        assert "stealer" in {item["category"] for item in triage["category_signals"]}

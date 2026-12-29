@@ -180,6 +180,12 @@ The agent creates a unique session and begins capture immediately. Start the sof
 
 The agent never launches a sample itself.
 
+### Demo case and recording view
+
+A synthetic infostealer case (`DEMO: fake controller app`) is created on first start. It is hand-written telemetry with reserved addresses; no sample is included or needed.
+
+**Recording view** in the header enlarges the dashboard and masks user names, host names, IPs, domains, and hashes for screen capture. Masking is best effort: check the footage before publishing. The Events CSV is masked too, but the Markdown report and Sigma export are not.
+
 ## Buffering and offline export
 
 Events are appended before transmission to:
@@ -294,6 +300,10 @@ dotnet build -c Release
 cd ..\LocalRun.Agent.Tests
 dotnet test -c Release
 ```
+
+## Planned: interactive sandbox
+
+[docs/interactive-sandbox-prompt.md](docs/interactive-sandbox-prompt.md) describes the next step: submit a file, watch it in a disposable Windows VM, and get the report.
 
 ## Current limitations
 

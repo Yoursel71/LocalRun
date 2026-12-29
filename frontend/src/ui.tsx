@@ -1,3 +1,4 @@
+import { maskForRecording } from "./recording";
 import { useState } from "react";
 import { Check, Clipboard } from "lucide-react";
 import type { Event, ProcessVerdict, Severity } from "./types";
@@ -149,5 +150,5 @@ export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> 
       (body as { detail?: string }).detail ||
         `${response.status} ${response.statusText}`,
     );
-  return body as T;
+  return maskForRecording(body as T);
 }

@@ -721,3 +721,17 @@ nav button {
 .sig-row small { color: #7c8aa0; font-size: 9px; line-height: 1.45; }
 .mitre-chip { flex: none; margin-top: 1px; padding: 2px 6px; border: 1px solid #2b4a72; border-radius: 3px; background: #132a4a; color: #5ab3ef; font: 600 8px var(--mono); text-decoration: none; white-space: nowrap; }
 .mitre-chip:hover { border-color: #42a6f5; color: #8ccbf7; }
+
+/* Recording view: readable at 1080p after video compression. */
+html.recording body { zoom: 1.45; }
+html.recording .app-shell, html.recording body { min-height: calc(100vh / 1.45); }
+html.recording .right-column { display: none; }
+html.recording .workspace-grid { grid-template-columns: minmax(0, 1fr); }
+.quiet-button.recording-on { border-color: #a5443d; background: #3a1a1c; color: #ff9a90; }
+html.recording .lab-nav, html.recording .sidebar .scope-label { display: none; }
+html.recording .sidebar nav { margin-top: 6px; }
+html.recording .sidebar nav button { height: 34px; }
+
+/* .behavior-child > span is meant for the tree glyph, not the badge. */
+.behavior-child > .severity-high { color: #ff9b7a; }
+.behavior-child > .severity-critical { color: #ff7f8b; }
