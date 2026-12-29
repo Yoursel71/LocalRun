@@ -20,6 +20,8 @@ from .models import BehaviorChain, Finding, ProcessRisk, Verdict
 from .profiles import ProcessProfile, build_process_profiles
 from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, persistence_kind, stable_id
 from .scoring import SEVERITY_ORDER, score_processes, score_verdict, severity_for_score
+from .story import Story, build_story
+from .windows_noise import normal_windows_processes
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class DetectionResult:
     yara_status: dict[str, Any]
     process_profiles: list[ProcessProfile]
     category_signals: list[CategorySignal]
+    story: Story
 
 
 _cache: dict[int, tuple[int, DetectionResult]] = {}
@@ -154,7 +157,7 @@ def _ioc_rows(
     return sorted(result, key=lambda row: (-SEVERITY_ORDER[row["risk_level"]], row["type"], row["value"].lower()))
 
 
-def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust: dict[int, Any]) -> tuple[dict[str, Any] | None, set[int]]:
+def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust: dict[int, Any], windows_pids: set[int]) -> tuple[dict[str, Any] | None, set[int]]:
     starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     root_pid = explicit_pid if explicit_pid in starts else None
     inferred = False
@@ -164,7 +167,8 @@ def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust
             context = trust.get(event.process_pid)
             name = (event.process_name or "").lower()
             # The OS boot chain is never the analyzed sample, even if a rule fired on it.
-            if name in BOOT_CHAIN or (context and "os_baseline_process" in context.trusted_context):
+            # Nor is a verified Windows file: catalog-signed ones can be reported unsigned.
+            if name in BOOT_CHAIN or event.process_pid in windows_pids or (context and "os_baseline_process" in context.trusted_context):
                 continue
             score = (25 if is_user_writable(event.process_path) else 0) + (20 if context and context.signed is False else 0)
             score += (15 if context and context.suspicious_context else 0)
@@ -181,7 +185,7 @@ def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust
             if parent is None or parent.process_pid in climbed: break
             parent_name = (parent.process_name or "").lower()
             parent_context = trust.get(parent.process_pid)
-            if parent_name in BOOT_CHAIN or parent_name in {"explorer.exe", "userinit.exe"} or is_browser(parent_name):
+            if parent_name in BOOT_CHAIN or parent_name in {"explorer.exe", "userinit.exe"} or is_browser(parent_name) or parent.process_pid in windows_pids:
                 break
             if parent_context and "os_baseline_process" in parent_context.trusted_context:
                 break
@@ -293,7 +297,8 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         events = normalize_for_detection(raw)
         trust = build_process_trust(events)
         analysis = db.get(Analysis, analysis_id)
-        root_process, sample_pids = _root_context(events, analysis.root_process_pid if analysis else None, trust)
+        windows_pids = set(normal_windows_processes(events, [], trust, set()))
+        root_process, sample_pids = _root_context(events, analysis.root_process_pid if analysis else None, trust, windows_pids)
         yara_matches, yara_status = _scan_yara(events, sample_pids)
         atomic = evaluate_rules(events, trust, root_process) + _yara_findings(yara_matches, events)
         all_findings, _ = correlate(events, atomic, root_process["pid"] if root_process else None)
@@ -301,7 +306,10 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         chains = build_chains(events, findings, root_process["pid"] if root_process else None)
         process_risks = score_processes(events, findings, trust, sample_pids)
         category_signals = classify_categories(chains, findings, process_risks)
-        profiles = build_process_profiles(events, findings, suppressed, trust, process_risks, sample_pids, root_process["pid"] if root_process else None, yara_matches)
+        root_pid = root_process["pid"] if root_process else None
+        normal_windows = normal_windows_processes(events, findings, trust, sample_pids)
+        profiles = build_process_profiles(events, findings, suppressed, trust, process_risks, sample_pids, root_pid, yara_matches, normal_windows)
+        story = build_story(events, findings, root_pid, sample_pids, len(normal_windows), raw_event_count)
         iocs = _ioc_rows(events, findings, process_risks, sample_pids, yara_matches)
         persistence_count = sum(item.category == "persistence" for item in findings)
         network_indicators = len({(event.dst_ip, event.dst_port, event.domain) for event in events if event.category == "network" or event.domain})
@@ -309,7 +317,7 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         result = DetectionResult(
             findings, suppressed, chains, process_risks, verdict, iocs, raw_event_count, len(events),
             {pid: item.as_dict() for pid, item in trust.items()}, _process_groups(events, process_risks),
-            root_process, yara_matches, yara_status, profiles, category_signals,
+            root_process, yara_matches, yara_status, profiles, category_signals, story,
         )
         with _cache_lock:
             _cache[analysis_id] = (generation, result)

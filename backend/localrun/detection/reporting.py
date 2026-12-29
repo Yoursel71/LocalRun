@@ -34,6 +34,43 @@ def _defang(value: str) -> str:
     return value
 
 
+def _md(value: Any) -> str:
+    """Sample-controlled names must not turn into links, images, or HTML in a report."""
+    return re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", str(value))
+
+
+def _defanged_md(text: str, indicators: list[str]) -> str:
+    safe = _md(text)
+    for indicator in sorted(set(indicators), key=len, reverse=True):
+        safe = safe.replace(_md(indicator), _defang(_md(indicator)))
+    return safe
+
+
+def _what_happened(story: dict[str, Any]) -> list[str]:
+    lines = ["## What happened", "", f"**{_defanged_md(story['headline'], story['headline_indicators'])}**", ""]
+    if story["steps"]:
+        lines += ["| Time | What happened | Severity | MITRE ATT&CK |", "| --- | --- | --- | --- |"]
+        for step in story["steps"]:
+            techniques = ", ".join(f"{item['id']} {item['name']}" for item in step["techniques"]) or "no matching technique"
+            lines.append(
+                f"| {step['offset_label']} | **{_md(step['process_name'])}** (PID {_fmt(step['process_pid'])}) "
+                f"{_defanged_md(step['text'], step['indicators'])} | {step['severity']} | {techniques} |"
+            )
+        lines.append("")
+        notes = list(dict.fromkeys(step["note"] for step in story["steps"] if step["note"]))
+        lines += [*(f"- {note}" for note in notes), ""] if notes else []
+    if story["omitted_steps"]:
+        lines += [f"{story['omitted_steps']} lower-severity steps are not listed.", ""]
+    if story["normal_windows_count"]:
+        lines += [f"{story['normal_windows_count']} normal Windows processes are left out. Their events are kept in the analysis.", ""]
+    if story["matrix"]:
+        lines += ["### MITRE ATT&CK techniques seen", ""]
+        for column in story["matrix"]:
+            lines.append(f"- **{column['tactic']}** ({column['tactic_id']}): " + ", ".join(f"{item['id']} {item['name']}" for item in column["techniques"]))
+        lines.append("")
+    return lines
+
+
 def build_report(analysis_name: str, analysis_id: int, result: "DetectionResult") -> dict[str, Any]:
     """Structured investigation report suitable for JSON or Markdown rendering."""
     verdict = result.verdict
@@ -74,6 +111,7 @@ def build_report(analysis_name: str, analysis_id: int, result: "DetectionResult"
             "network_indicators": verdict.network_indicators, "ioc_count": verdict.ioc_count,
         },
         "root_process": result.root_process,
+        "what_happened": result.story.as_dict(),
         "suspicious_processes": [profile_block(p) for p in suspicious],
         "chains": [chain.as_dict() for chain in result.chains],
         "persistence": persistence,
@@ -109,6 +147,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"# LocalRun investigation report — {report['analysis_name']}")
     lines.append("")
+    lines += _what_happened(report["what_happened"])
     lines.append(f"**Verdict:** {verdict['level']} · {verdict['score']}/100 "
                  f"(confidence: {verdict['confidence']})")
     lines.append("")

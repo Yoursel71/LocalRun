@@ -240,6 +240,7 @@ def events(
     category: Literal["process", "file", "registry", "network", "dns", "image", "service", "task", "persistence", "telemetry", "injection"] | None = None,
     search: str | None = None,
     process_pid: int | None = Query(default=None, ge=1),
+    ids: str | None = Query(default=None, max_length=4000, pattern=r"^\d{1,18}(,\d{1,18})*$"),
     after_id: int | None = Query(default=None, ge=0),
     before_id: int | None = Query(default=None, ge=1),
     limit: int = Query(1000, ge=1, le=5000),
@@ -249,6 +250,8 @@ def events(
     if after_id is not None and before_id is not None:
         raise HTTPException(422, "after_id and before_id cannot be combined")
     query = select(NormalizedEvent).where(NormalizedEvent.analysis_id == analysis_id)
+    if ids:
+        query = query.where(NormalizedEvent.id.in_([int(value) for value in ids.split(",")]))
     if category:
         query = query.where(NormalizedEvent.category == category)
     if process_pid:
@@ -337,10 +340,17 @@ def triage(analysis_id: int, db: Db, finding_limit: int = Query(1000, ge=1, le=5
         "yara_matches": result.yara_matches[:500],
         "yara_status": result.yara_status,
         "category_signals": [item.as_dict() for item in result.category_signals],
+        "story": result.story.as_dict(),
         "raw_event_count": result.raw_event_count,
         "normalized_event_count": result.normalized_event_count,
         "cache_hit": cache_hit,
     }
+
+
+@app.get("/api/analyses/{analysis_id}/story")
+def story(analysis_id: int, db: Db):
+    _analysis_or_404(db, analysis_id)
+    return analyze(db, analysis_id).story.as_dict()
 
 
 @app.get("/api/analyses/{analysis_id}/findings")

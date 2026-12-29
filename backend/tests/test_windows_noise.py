@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from localrun.db import SessionLocal
+from localrun.detection import analyze
+from localrun.main import app
+
+from test_detection import create_analysis, event
+
+SYSTEM32 = r"C:\Windows\System32"
+MICROSOFT = '{"signed":true,"signature_valid":"true","signer_subject":"CN=Microsoft Windows, O=Microsoft Corporation, C=US","publisher":"Microsoft Corporation"}'
+# How the agent reports a catalog-signed Windows file: no embedded signature found.
+NO_EMBEDDED = '{"signed":false,"signature_valid":"false","publisher":"Microsoft Corporation"}'
+
+
+def process(at: float, pid: int, ppid: int, name: str, path: str | None = None, detail: str | None = MICROSOFT, target: str | None = None):
+    return event(at, "process", "create", pid=pid, ppid=ppid, name=name, path=path or rf"{SYSTEM32}\{name}", target=target or name, detail=detail)
+
+
+def boot() -> list:
+    return [
+        event(0, "process", "create", pid=4, ppid=0, name="System", path="System"),
+        event(0, "process", "create", pid=100, ppid=4, name="Registry", path="Registry"),
+        process(.1, 300, 4, "smss.exe"), process(.2, 400, 300, "csrss.exe"), process(.2, 410, 300, "wininit.exe"),
+        process(.3, 420, 300, "winlogon.exe"), process(.4, 500, 410, "services.exe"), process(.4, 510, 410, "lsass.exe"),
+        process(.5, 600, 500, "svchost.exe", target=r"C:\Windows\System32\svchost.exe -k netsvcs -p"),
+        process(.5, 610, 500, "svchost.exe", target=r"C:\Windows\System32\svchost.exe -k DcomLaunch -p"),
+    ]
+
+
+def idle_windows() -> list:
+    return boot() + [
+        process(1, 700, 500, "MsMpEng.exe", r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.25110.5-0\MsMpEng.exe"),
+        process(1, 710, 500, "spoolsv.exe", detail=NO_EMBEDDED), process(1, 720, 500, "SearchIndexer.exe", detail=NO_EMBEDDED),
+        process(1, 730, 420, "dwm.exe", detail=NO_EMBEDDED), process(1, 740, 420, "userinit.exe", detail=NO_EMBEDDED),
+        process(1.1, 750, 740, "explorer.exe", r"C:\Windows\explorer.exe"),
+        process(1.2, 760, 610, "RuntimeBroker.exe", detail=NO_EMBEDDED),
+        process(1.2, 770, 610, "SearchHost.exe", r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"),
+        process(1.3, 780, 610, "WmiPrvSE.exe", rf"{SYSTEM32}\wbem\WmiPrvSE.exe", detail=NO_EMBEDDED),
+        process(1.4, 790, 600, "taskhostw.exe", detail=NO_EMBEDDED), process(1.5, 795, 600, "SecurityHealthHost.exe"),
+        event(3, "file", "create", pid=600, name="svchost", target=r"C:\Windows\SoftwareDistribution\Download\update.exe", sha256="b" * 64),
+        event(4, "dns", "query", pid=600, name="svchost", domain="update.microsoft.invalid", target="update.microsoft.invalid", protocol="dns"),
+        event(5, "network", "connect", pid=600, name="svchost", domain="update.microsoft.invalid", dst_ip="203.0.113.80", dst_port=443, protocol="tcp"),
+        event(6, "network", "connect", pid=610, name="svchost", dst_ip="203.0.113.81", dst_port=7680, protocol="tcp"),
+        event(7, "registry", "modify", pid=600, name="svchost", target=r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters", detail='{"value_name":"CacheLimit"}'),
+    ]
+
+
+def result_for(name: str, rows):
+    analysis_id = create_analysis(name, rows)
+    with SessionLocal() as db:
+        return analysis_id, analyze(db, analysis_id)
+
+
+def profiles(result):
+    return {item.pid: item for item in result.process_profiles}
+
+
+def test_idle_windows_is_silent_and_every_process_is_hidden_by_default():
+    analysis_id, result = result_for("noise-idle", idle_windows())
+    assert result.findings == [] and result.verdict.score == 0 and result.root_process is None
+    assert result.story.steps == [] and result.story.matrix == []
+    visible = [item.name for item in result.process_profiles if not item.windows_normal]
+    assert visible == []
+    assert result.story.normal_windows_count == len(result.process_profiles) == 21
+    svchost = profiles(result)[600]
+    assert svchost.windows_basis == {"location": SYSTEM32, "parent": "started by services.exe", "signature": "Microsoft signature valid"}
+    assert svchost.display_class == "trusted"
+    # Hidden is not deleted.
+    with TestClient(app) as client:
+        assert len(client.get(f"/api/analyses/{analysis_id}/events").json()) == len(idle_windows())
+
+
+def test_fake_svchost_is_never_hidden():
+    fakes = [
+        process(2, 900, 500, "svchost.exe", r"C:\Users\lab\AppData\Roaming\svchost.exe", NO_EMBEDDED),  # wrong folder
+        process(2, 901, 500, "svchost.exe", r"C:\Windows\System32\spool\drivers\color\svchost.exe", None),  # System32 subfolder
+        process(2, 902, 750, "svchost.exe"),  # right file, wrong parent
+        process(2, 903, 500, "svchost.exe", detail=NO_EMBEDDED),  # svchost.exe is never unsigned
+        process(2, 904, 500, "svchost.exe", detail='{"signed":true,"signature_valid":"true","signer_subject":"CN=Other Vendor"}'),
+        process(2, 905, 500, "svchost.exe", "svchost.exe", None),  # name only: location unknown
+        process(2, 906, 900, "SecurityHealthHost.exe"),  # started by a fake
+    ]
+    _id, result = result_for("noise-fake", idle_windows() + fakes)
+    rows = profiles(result)
+    assert not any(rows[pid].windows_normal for pid in range(900, 907))
+    assert rows[600].windows_normal
+
+
+def test_system_file_written_during_the_capture_is_not_trusted():
+    rows = idle_windows() + [
+        event(8, "file", "create", pid=600, name="svchost", target=rf"{SYSTEM32}\newsvc.exe"),
+        process(9, 910, 500, "newsvc.exe"),
+    ]
+    _id, result = result_for("noise-replaced", rows)
+    assert not profiles(result)[910].windows_normal
+
+
+def test_windows_tools_started_by_the_sample_stay_visible():
+    sample = r"C:\Users\lab\Downloads\sample.exe"
+    tools = ["powershell.exe", "cmd.exe", "rundll32.exe", "mshta.exe", "schtasks.exe", "whoami.exe", "conhost.exe", "svchost.exe"]
+    rows = idle_windows() + [process(10, 1000, 750, "sample.exe", sample, NO_EMBEDDED)]
+    rows += [process(11 + index, 1001 + index, 1000, name) for index, name in enumerate(tools)]
+    _id, result = result_for("noise-sample-tools", rows)
+    by_pid = profiles(result)
+    for pid in range(1000, 1001 + len(tools)):
+        assert not by_pid[pid].windows_normal
+        assert by_pid[pid].display_class == "sample"
+
+
+def test_injected_windows_process_becomes_visible():
+    sample = r"C:\Users\lab\Downloads\sample.exe"
+    rows = idle_windows() + [
+        process(10, 1000, 750, "sample.exe", sample, NO_EMBEDDED),
+        event(11, "injection", "remote_thread", pid=1000, name="sample.exe", target=r"C:\Windows\explorer.exe", detail='{"target_pid":750,"target_image":"C:\\\\Windows\\\\explorer.exe"}'),
+        event(12, "image", "load", pid=790, name="taskhostw", target=r"C:\Users\lab\AppData\Local\Temp\x.dll"),
+    ]
+    _id, result = result_for("noise-injected", rows)
+    by_pid = profiles(result)
+    assert not by_pid[750].windows_normal and by_pid[750].display_class != "trusted"
+    assert not by_pid[790].windows_normal
+    assert by_pid[600].windows_normal
+    assert any("started a thread inside explorer.exe" in step.text for step in result.story.steps)
