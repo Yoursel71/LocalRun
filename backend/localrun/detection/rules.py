@@ -10,7 +10,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ..models import NormalizedEvent
-from .baseline import ProcessTrust, is_runtime_dll
+from .baseline import ProcessTrust, in_onedrive_folder, is_runtime_dll
 from .beaconing import detect_beacon_candidates
 from .models import Finding, Severity
 
@@ -228,7 +228,7 @@ def _is_appdata(path: str) -> bool:
 
 
 def _is_user_writable(path: str) -> bool:
-    return _is_temp(path) or _is_appdata(path) or "\\users\\public\\" in path or "\\downloads\\" in path or "\\desktop\\" in path
+    return _is_temp(path) or _is_appdata(path) or "\\users\\public\\" in path or "\\downloads\\" in path or "\\desktop\\" in path or in_onedrive_folder(path)
 
 
 # Real anti-ransomware heuristics (Controlled Folder Access, CryptoDrop, RWGuard)
@@ -241,7 +241,7 @@ USER_CONTENT_DIRECTORIES = ("\\documents\\", "\\desktop\\", "\\pictures\\", "\\v
 
 
 def _is_user_content_path(path: str) -> bool:
-    return any(fragment in path for fragment in USER_CONTENT_DIRECTORIES)
+    return any(fragment in path for fragment in USER_CONTENT_DIRECTORIES) or in_onedrive_folder(path)
 
 
 def _extension(path: str) -> str:
@@ -436,7 +436,7 @@ def collapse_findings(findings: list[Finding]) -> list[Finding]:
     return sorted(collapsed, key=lambda item: (-item.score, item.timestamp, item.id))
 
 
-def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None, root_process: dict[str, Any] | None = None) -> list[Finding]:
+def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None, root_process: dict[str, Any] | None = None, *, read_files: bool = True) -> list[Finding]:
     findings: list[Finding] = []
     trust = trust or {}
     process_starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
@@ -639,7 +639,7 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             extension, funneled_rows = funnel
             findings.append(finding(SPECS["EXTENSION_FUNNELING"], anchor, target=extension, evidence={"new_extension": extension, "file_count": len(funneled_rows)}, event_ids=[row.id for row in funneled_rows]))
 
-        entropy = _high_entropy_rewrite_candidate(window)
+        entropy = _high_entropy_rewrite_candidate(window) if read_files else None
         if entropy:
             findings.append(finding(SPECS["HIGH_ENTROPY_REWRITE"], anchor, evidence=entropy, event_ids=window_ids))
 

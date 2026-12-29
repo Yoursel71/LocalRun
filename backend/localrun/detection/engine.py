@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from ..models import Analysis, NormalizedEvent
+from ..models import Analysis, NormalizedEvent, SandboxRun
 from ..yara import get_yara_engine
 from .behaviors import evaluate_behaviors, remote_access_findings
 from .baseline import BOOT_CHAIN, build_process_trust, is_browser, is_user_writable, suppress_background_findings
@@ -305,9 +305,12 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
             if basis["parent"] != "parent not recorded" or basis["signature"] == "Microsoft signature valid"
         }
         root_process, sample_pids = _root_context(events, analysis.root_process_pid if analysis else None, trust, windows_pids)
-        yara_matches, yara_status = _scan_yara(events, sample_pids)
+        # In a sandbox run the paths belong to the guest, and the sample chooses them.
+        # Opening them here would read files of this computer that only share the name.
+        from_guest = db.scalar(select(SandboxRun.id).where(SandboxRun.analysis_id == analysis_id).limit(1)) is not None
+        yara_matches, yara_status = _scan_yara([] if from_guest else events, sample_pids)
         root_pid = root_process["pid"] if root_process else None
-        atomic = evaluate_rules(events, trust, root_process) + evaluate_behaviors(events, trust, sample_pids, windows_pids) + _yara_findings(yara_matches, events)
+        atomic = evaluate_rules(events, trust, root_process, read_files=not from_guest) + evaluate_behaviors(events, trust, sample_pids, windows_pids) + _yara_findings(yara_matches, events)
         all_findings, _ = correlate(events, atomic, root_pid)
         all_findings, housekeeping = suppress_windows_housekeeping(events, all_findings, trust, windows_pids, sample_pids, root_pid)
         findings, suppressed = suppress_background_findings(all_findings, trust, events, sample_pids)

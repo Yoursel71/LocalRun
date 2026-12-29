@@ -62,9 +62,18 @@ def metadata(event: NormalizedEvent) -> dict[str, Any]:
         return {}
 
 
+# With folder backup on, OneDrive names Desktop and Documents in the language of Windows
+# ("Masaüstü", "Belgeler"), so the whole synchronized folder counts, whatever its parts are called.
+_ONEDRIVE_FOLDER = re.compile(r"\\users\\[^\\]+\\onedrive(?: - [^\\]+)?\\")
+
+
+def in_onedrive_folder(path: str) -> bool:
+    return bool(_ONEDRIVE_FOLDER.search(path))
+
+
 def is_user_writable(path: str | None) -> bool:
     value = (path or "").replace("/", "\\").lower()
-    return any(part in value for part in ("\\appdata\\", "\\temp\\", "\\tmp\\", "\\downloads\\", "\\desktop\\", "\\users\\public\\"))
+    return any(part in value for part in ("\\appdata\\", "\\temp\\", "\\tmp\\", "\\downloads\\", "\\desktop\\", "\\users\\public\\")) or in_onedrive_folder(value)
 
 
 def is_protected_windows_path(path: str | None) -> bool:
