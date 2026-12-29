@@ -66,7 +66,10 @@ const HASH = /\b(?:[0-9a-f]{64}|[0-9a-f]{40}|[0-9a-f]{32})\b/gi;
 
 function learn(value: unknown, key = "", parent: Record<string, unknown> = {}) {
   if (typeof value === "string") {
-    const isHost = key === "domain" || (key === "value" && parent.type === "domain");
+    const isHost =
+      key === "domain" ||
+      key.endsWith("indicators") ||
+      (key === "value" && parent.type === "domain");
     if (isHost && value.includes(".") && !/^[\d.]+$/.test(value)) domains.add(value);
     if (key === "hostname" && value.length > 2) hosts.add(value);
     for (const match of value.matchAll(USER_PATH))
@@ -113,6 +116,17 @@ function walk(value: unknown, key = ""): unknown {
       Object.entries(value).map(([name, item]) => [name, walk(item, name)]),
     );
   return value;
+}
+
+// The Markdown report is plain text from the backend, with defanged ("a[.]b") indicators
+// and escaped underscores ("lab\_user") that would otherwise hide known names.
+export function maskReport(report: string) {
+  if (!active) return report;
+  const text = report.replaceAll("[.]", ".").replaceAll("\\_", "_");
+  for (const [, value] of text.matchAll(/^\| domain \| `([^`]+)`/gm))
+    if (value.includes(".")) domains.add(value);
+  learn(text);
+  return maskText(text);
 }
 
 export function maskForRecording<T>(data: T): T {
