@@ -15,7 +15,7 @@ CORRELATION_SPECS = {
     "PROCESS_QUICK_NETWORK": RuleSpec("PROCESS_QUICK_NETWORK", "Process connected shortly after launch", "A process made a network connection within thirty seconds of starting.", "low", 12, "network"),
     "DROPPED_EXEC_NETWORK": RuleSpec("DROPPED_EXEC_NETWORK", "Newly dropped executable established network access", "A recently created and launched executable contacted a remote endpoint.", "high", 36, "network"),
     "DNS_NETWORK_CORRELATION": RuleSpec("DNS_NETWORK_CORRELATION", "DNS query followed by network connection", "A process queried DNS and then connected within sixty seconds.", "low", 10, "network"),
-    "CRED_STORE_ACCESS_THEN_EGRESS": RuleSpec("CRED_STORE_ACCESS_THEN_EGRESS", "Credential store access followed by network egress", "A process that accessed a browser credential or cookie store made a network connection shortly afterward.", "high", 44, "network"),
+    "CRED_STORE_ACCESS_THEN_EGRESS": RuleSpec("CRED_STORE_ACCESS_THEN_EGRESS", "Credential store access followed by network egress", "A process that accessed saved credentials, app sign-in files, or a wallet made a network connection shortly afterward.", "high", 44, "network"),
     "DOWNLOAD_DROP_EXECUTE": RuleSpec("DOWNLOAD_DROP_EXECUTE", "Downloaded content was dropped and executed", "A built-in download tool ran shortly before a file was created and then launched from the same path.", "high", 42, "process"),
 }
 

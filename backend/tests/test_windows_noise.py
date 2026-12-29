@@ -122,3 +122,58 @@ def test_injected_windows_process_becomes_visible():
     assert not by_pid[790].windows_normal
     assert by_pid[600].windows_normal
     assert any("started a thread inside explorer.exe" in step.text for step in result.story.steps)
+
+
+def update_night() -> list:
+    """What a real, untouched Windows does while it idles: updates, services, tasks, OneDrive."""
+    onedrive = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\OneDrive.exe"
+    servicing = r"C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.1_none_a\TiWorker.exe"
+    patch = r"C:\Windows\SoftwareDistribution\Download\Install\AM_Delta_Patch_1.443.exe"
+    edge_temp = r"C:\Program Files (x86)\Microsoft\Temp\EU1234.tmp\MicrosoftEdgeUpdate.exe"
+    return [
+        process(20, 800, 610, "TiWorker.exe", servicing), process(20, 810, 500, "TrustedInstaller.exe", r"C:\Windows\servicing\TrustedInstaller.exe"),
+        *(event(21 + index / 10, "file", "write", pid=800, name="TiWorker", target=rf"{SYSTEM32}\updated{index}.dll") for index in range(25)),
+        event(22, "file", "write", pid=4, name="System", target=r"C:\Program Files\Vendor\lib.dll"),
+        *(event(23 + index, "registry", "modify", pid=500, name="services", target=rf"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\{name}", detail='{"value_name":"ImagePath"}') for index, name in enumerate(("wuauserv", "WinDefend", "MpKsl1a2b3c4d"))),
+        event(26, "service", "create", target=r"C:\ProgramData\Microsoft\Windows Defender\Definition Updates\{A1}\MpKslDrv.sys"),
+        event(26, "service", "create", target=r"\SystemRoot\System32\drivers\newdriver.sys"),
+        event(27, "task", "create", target=r"\Microsoft\Windows\UpdateOrchestrator\Schedule Work"),
+        event(28, "file", "create", pid=600, name="svchost", target=patch), process(29, 820, 600, "AM_Delta_Patch_1.443.exe", patch),
+        event(31, "network", "connect", pid=820, name="AM_Delta_Patch_1.443", dst_ip="203.0.113.81", dst_port=443, protocol="tcp"),
+        event(33, "file", "delete", pid=600, name="svchost", target=patch),
+        process(30, 830, 750, "OneDrive.exe", onedrive, target=f'"{onedrive}" /background'),
+        event(31, "network", "connect", pid=830, name="OneDrive", dst_ip="203.0.113.82", dst_port=443, protocol="tcp"),
+        process(32, 840, 600, "MicrosoftEdgeUpdate.exe", r"C:\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe"),
+        event(33, "file", "create", pid=840, name="MicrosoftEdgeUpdate", target=edge_temp), process(34, 850, 840, "MicrosoftEdgeUpdate.exe", edge_temp),
+        event(35, "registry", "modify", pid=600, name="svchost", target=r"HKCU\Software\Classes\AppX9kvz\shell\open\command", detail='{"value_name":"DelegateExecute"}'),
+    ]
+
+
+def test_windows_update_and_service_records_raise_nothing():
+    _id, result = result_for("noise-update", idle_windows() + update_night())
+    assert [(item.rule_id, item.process_name, item.target) for item in result.findings] == []
+    assert result.verdict.score == 0 and result.root_process is None and result.story.steps == []
+    # Kept with a reason instead of dropped.
+    reasons = {item.rule_id for item in result.suppressed_findings if "Windows" in (item.suppressed_reason or "")}
+    assert {"EXISTING_EXECUTABLE_MODIFIED", "REG_PERSISTENCE", "SERVICE_CREATED", "TASK_CREATED", "FILE_DROP_EXECUTED"} <= reasons
+
+
+def test_the_same_records_stay_visible_when_a_sample_could_have_caused_them():
+    sample = r"C:\Users\lab\Downloads\sample.exe"
+    key = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\helper"
+    rows = idle_windows() + [
+        process(10, 1000, 750, "sample.exe", sample, NO_EMBEDDED),
+        event(11, "registry", "create", pid=500, name="services", target=key), event(11.1, "registry", "modify", pid=500, name="services", target=key, detail='{"value_name":"ImagePath"}'),
+        event(11.2, "service", "create", target=r"C:\Users\lab\AppData\Roaming\helper.exe"),
+        event(12, "task", "create", target=r"\Microsoft\Windows\helper"),
+    ]
+    _id, result = result_for("noise-sample-service", rows)
+    assert {"REG_PERSISTENCE", "SERVICE_CREATED", "TASK_CREATED"} <= {item.rule_id for item in result.findings}
+
+
+def test_onedrive_look_alikes_are_not_excused():
+    path = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\OneDrive.exe"
+    for index, (where, detail) in enumerate(((path, NO_EMBEDDED), (path, None), (r"C:\Users\lab\AppData\Roaming\OneDrive.exe", MICROSOFT))):
+        _id, result = result_for(f"noise-onedrive-{index}", idle_windows() + [process(10, 1000, 750, "OneDrive.exe", where, detail)])
+        assert not profiles(result)[1000].windows_normal
+        assert "PROC_APPDATA_EXEC" in {item.rule_id for item in result.findings}

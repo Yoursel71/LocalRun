@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..models import Analysis, NormalizedEvent
 from ..yara import get_yara_engine
+from .behaviors import evaluate_behaviors, remote_access_findings
 from .baseline import BOOT_CHAIN, build_process_trust, is_browser, is_user_writable, suppress_background_findings
 from .classification import CategorySignal, classify_categories
 from .correlations import build_chains, correlate
@@ -21,7 +22,7 @@ from .profiles import ProcessProfile, build_process_profiles
 from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, persistence_kind, stable_id
 from .scoring import SEVERITY_ORDER, score_processes, score_verdict, severity_for_score
 from .story import Story, build_story
-from .windows_noise import normal_windows_processes
+from .windows_noise import normal_windows_processes, suppress_windows_housekeeping
 
 
 @dataclass(frozen=True)
@@ -297,16 +298,24 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
         events = normalize_for_detection(raw)
         trust = build_process_trust(events)
         analysis = db.get(Analysis, analysis_id)
-        windows_pids = set(normal_windows_processes(events, [], trust, set()))
+        # Hiding a row needs a clean identity. Silencing a finding needs more: the parent or
+        # the signature must have been seen, not merely be free of contradictions.
+        windows_pids = {
+            pid for pid, basis in normal_windows_processes(events, [], trust, set()).items()
+            if basis["parent"] != "parent not recorded" or basis["signature"] == "Microsoft signature valid"
+        }
         root_process, sample_pids = _root_context(events, analysis.root_process_pid if analysis else None, trust, windows_pids)
         yara_matches, yara_status = _scan_yara(events, sample_pids)
-        atomic = evaluate_rules(events, trust, root_process) + _yara_findings(yara_matches, events)
-        all_findings, _ = correlate(events, atomic, root_process["pid"] if root_process else None)
+        root_pid = root_process["pid"] if root_process else None
+        atomic = evaluate_rules(events, trust, root_process) + evaluate_behaviors(events, trust, sample_pids, windows_pids) + _yara_findings(yara_matches, events)
+        all_findings, _ = correlate(events, atomic, root_pid)
+        all_findings, housekeeping = suppress_windows_housekeeping(events, all_findings, trust, windows_pids, sample_pids, root_pid)
         findings, suppressed = suppress_background_findings(all_findings, trust, events, sample_pids)
-        chains = build_chains(events, findings, root_process["pid"] if root_process else None)
+        suppressed += housekeeping
+        findings += remote_access_findings(events, findings)
+        chains = build_chains(events, findings, root_pid)
         process_risks = score_processes(events, findings, trust, sample_pids)
         category_signals = classify_categories(chains, findings, process_risks)
-        root_pid = root_process["pid"] if root_process else None
         normal_windows = normal_windows_processes(events, findings, trust, sample_pids)
         profiles = build_process_profiles(events, findings, suppressed, trust, process_risks, sample_pids, root_pid, yara_matches, normal_windows)
         story = build_story(events, findings, root_pid, sample_pids, len(normal_windows), raw_event_count)
