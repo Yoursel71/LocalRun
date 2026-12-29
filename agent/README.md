@@ -16,7 +16,7 @@ Two ordinary ETW sources, available to any administrator, are used natively:
 - Kernel thread events name the process that created each thread. A thread created in another process is reported, except the first thread of a new process, which its parent always creates.
 - `Microsoft-Windows-Kernel-Audit-API-Calls` reports `OpenProcess`. Only successful opens of `lsass.exe` with memory-read access are kept. Microsoft does not document this provider, so a Windows update may change it.
 
-Both were written and unit-tested on Linux. They have not yet been checked against a real Windows capture.
+Remote thread events were seen on a real Windows 11 (build 26300). An actual injection and an LSASS memory read were not tried there.
 
 Memory writes, thread hijacking, and hollowing need the `Microsoft-Windows-Threat-Intelligence` provider, which Windows gates to processes holding a Microsoft-signed ELAM ("Antimalware" Protected-Process-Light) relationship. This project does not implement or document a way around that gate; the same techniques used to bypass it are what real malware uses to blind EDR.
 

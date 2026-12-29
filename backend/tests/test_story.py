@@ -186,3 +186,17 @@ def test_sample_controlled_names_cannot_inject_markup_into_the_report():
     result = result_for("story-markup", rows)
     section = render_markdown(build_report("x", 1, result)).split("**Verdict:**")[0]
     assert "](http" not in section.replace("\\]", "") and "<img" not in section.replace("\\<", "")
+
+
+def test_one_reg_command_is_one_autostart_entry():
+    line = r"reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Demo /d notepad.exe /f"
+    rows = [
+        event(1, "process", "create", pid=50, name="setup.exe", path=r"C:\Users\lab\Downloads\setup.exe", target="setup.exe", detail='{"signed":false}'),
+        event(2, "process", "create", pid=51, ppid=50, name="reg.exe", path=r"C:\Windows\System32\reg.exe", target=line),
+    ]
+    only_command = result_for("story-reg-command", rows, 50)
+    assert "added an autostart entry" in only_command.story.headline and any("ran a command to add a program to startup" in text for text in sentences(only_command))
+    value = event(2.1, "registry", "modify", pid=51, name="reg", target=r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", detail='{"value_name":"Demo","data":"notepad.exe"}')
+    both = result_for("story-reg-both", [*rows, value], 50)
+    assert "added an autostart entry" in both.story.headline
+    assert [text for text in sentences(both) if "start" in text and "reg.exe" in text] == [text for text in sentences(both) if "Run key" in text]

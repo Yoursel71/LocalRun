@@ -257,3 +257,16 @@ def test_windows_security_registers_its_own_link():
     for pid, name, key in ((900, "SecurityHealthService", "txtfile"), (1000, "sample", "WdMam")):
         _id, result = result_for(f"noise-security-link-{pid}-{key}", rows + [write(11, pid, name, key)])
         assert "REG_PERSISTENCE" in {item.rule_id for item in result.findings}
+
+
+def test_store_app_links_are_housekeeping_only_for_microsoft_apps():
+    links = r"C:\Users\lab\AppData\Local\Microsoft\WindowsApps"
+    rows = idle_windows() + [process(9, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)]
+    def link(package, pid=600, name="svchost"): return [event(11, "file", "create", pid=pid, name=name, target=path) for path in (rf"{links}\olk.exe", rf"{links}\{package}\olk.exe")]
+    def drops(name, extra):
+        _id, result = result_for(name, rows + extra)
+        return {item.rule_id for item in result.findings} & {"FILE_APPDATA_DROP", "EXISTING_EXECUTABLE_MODIFIED"}
+    backup = event(12, "file", "write", pid=600, name="svchost", target=rf"{links}\Backup\Microsoft.OutlookForWindows_8wekyb3d8bbwe\olk.exe")
+    assert not drops("noise-store-link", [*link("Microsoft.OutlookForWindows_8wekyb3d8bbwe"), backup])
+    assert drops("noise-store-foreign", link("Someone.Else_abcdefghjkmnp"))
+    assert drops("noise-store-sample", link("Microsoft.OutlookForWindows_8wekyb3d8bbwe", 1000, "sample"))

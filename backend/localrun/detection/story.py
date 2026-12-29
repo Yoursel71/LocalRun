@@ -592,11 +592,14 @@ def _group(ctx: _Context, findings: list[Finding]) -> dict[tuple[int | None, str
     groups: dict[tuple[int | None, str, str], list[Finding]] = defaultdict(list)
     # A file that was dropped and then launched is told once, by the launch.
     launched = {event_id for item in findings if item.rule_id == "FILE_DROP_EXECUTED" for event_id in item.event_ids}
+    # The same for reg.exe: its command line and the value it wrote are one autostart entry.
+    wrote_value = {item.process_pid for item in findings if item.rule_id == "REG_PERSISTENCE"}
     enumerations: list[Finding] = []
     for item in findings:
         beat, pid = BEAT_BY_RULE.get(item.rule_id), item.process_pid
         if beat is None:
             continue
+        if item.rule_id == "REG_TOOL_RUNKEY" and pid in wrote_value: continue
         target = (item.target or "").lower()
         if beat == "drop":
             if launched.intersection(item.event_ids): continue

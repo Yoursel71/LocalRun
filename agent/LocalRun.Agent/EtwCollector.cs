@@ -25,6 +25,7 @@ internal sealed class EtwCollector : IDisposable
     private readonly ImagePathWait pathWait = new(TimeSpan.FromSeconds(2));
     private readonly SandboxRunner runner = SandboxRunner.Find();
     private readonly RegistryKeyNames keyNames = new();
+    private readonly StaleFileNames fileNames = new();
     private readonly RepeatFilter registryRepeats = new(TimeSpan.FromSeconds(10));
     private readonly RepeatFilter dnsRepeats = new(TimeSpan.FromSeconds(5));
     private readonly ConcurrentDictionary<int, string> processNames = new();
@@ -65,11 +66,13 @@ internal sealed class EtwCollector : IDisposable
         kernel.ProcessStartGroup += data => HandleProcess(data, "create");
         kernel.ProcessEndGroup += data => HandleProcess(data, "terminate");
         kernel.ThreadStart += HandleThreadStart;
-        kernel.FileIOCreate += HandleFileCreate;
+        kernel.FileIOCreate += data => { fileNames.Opening(data.IrpPtr, data.FileObject); HandleFileCreate(data); };
+        kernel.FileIOOperationEnd += data => fileNames.Ended(data.IrpPtr, data.NtStatus);
+        kernel.FileIOClose += data => fileNames.Closed(data.FileObject);
         kernel.FileIOFileCreate += data => HandleFile(data, "create");
-        kernel.FileIOWrite += data => HandleFile(data, "write");
-        kernel.FileIORename += data => HandleFile(data, "rename");
-        kernel.FileIODelete += data => HandleFile(data, "delete");
+        kernel.FileIOWrite += data => { if (!fileNames.IsStale(data.FileObject)) HandleFile(data, "write"); };
+        kernel.FileIORename += data => { if (!fileNames.IsStale(data.FileObject)) HandleFile(data, "rename"); };
+        kernel.FileIODelete += data => { if (!fileNames.IsStale(data.FileObject)) HandleFile(data, "delete"); };
         kernel.FileIOFileDelete += data => HandleFile(data, "delete");
         kernel.RegistryKCBCreate += data => keyNames.Learn(data.KeyHandle, data.KeyName);
         kernel.RegistryKCBDelete += data => keyNames.Forget(data.KeyHandle);
