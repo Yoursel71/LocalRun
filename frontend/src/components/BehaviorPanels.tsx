@@ -167,6 +167,7 @@ export function CommandExecutionsPanel({
           const parent = item.ppid ? byPid.get(item.ppid) : undefined;
           const interesting =
             INTERESTING_CLASSES.has(item.display_class) ||
+            item.windows_normal || // present only after "Show"
             item.sample_tree ||
             item.tags.length > 0 ||
             item.interpreter ||

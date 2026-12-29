@@ -735,3 +735,66 @@ html.recording .sidebar nav button { height: 34px; }
 /* .behavior-child > span is meant for the tree glyph, not the badge. */
 .behavior-child > .severity-high { color: #ff9b7a; }
 .behavior-child > .severity-critical { color: #ff7f8b; }
+
+/* ---- What happened: the story at the top of Overview ---- */
+.story-headline { margin: 0; padding: 16px 16px 14px; color: #eef3f8; font-size: 16px; line-height: 1.5; text-wrap: pretty; overflow-wrap: anywhere; }
+.story-quiet { margin: 0; padding: 0 16px 14px; color: #8a96a3; font-size: 11px; }
+.story-steps { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line2); }
+.story-step { border-bottom: 1px solid var(--line2); --step: #8190a0; }
+.step-low { --step: #6eb7dc; }
+.step-medium { --step: #e5b75c; }
+.step-high { --step: #ee876f; }
+.step-critical { --step: #ff667c; }
+.story-row { width: 100%; padding: 9px 14px; border: 0; background: transparent; display: grid; grid-template-columns: 44px 26px minmax(0, 1fr) auto 62px 14px; align-items: center; gap: 10px; text-align: left; }
+.story-row:hover, .story-step.open > .story-row { background: #16294a; }
+.story-row:focus-visible, .matrix-cell:focus-visible, .story-event:focus-visible, .windows-row button:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.story-row > time { color: #a9b5c1; font: 600 11px var(--mono); font-variant-numeric: tabular-nums; }
+.story-row > svg { color: #66727e; }
+.story-icon { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: var(--step); background: color-mix(in srgb, var(--step) 14%, transparent); }
+.story-text { color: #c3ccd6; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.story-text b { color: #f1f5f9; }
+.story-mitre { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 150px; }
+.story-mitre em { padding: 2px 5px; border: 1px solid #2b4a72; border-radius: 3px; color: #7fc3f3; font: 600 9px var(--mono); }
+.story-mitre em.none { border-color: transparent; color: #7c8895; font-weight: 400; }
+.story-evidence { padding: 4px 14px 14px 94px; display: grid; gap: 9px; background: #0d1a2d; }
+.story-evidence p { margin: 8px 0 0; color: #aab5c0; font-size: 11px; }
+.story-evidence h4 { margin: 2px 0 -3px; color: #8a96a3; font: 600 10px var(--mono); }
+.story-process { margin-top: 6px; display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+.story-process > div { min-width: 0; display: grid; gap: 3px; }
+.story-process strong { font-size: 11.5px; }
+.story-process span { color: #8a96a3; font-size: 10.5px; }
+.story-process code { color: #a3adb8; font: 10px/1.5 var(--mono); overflow-wrap: anywhere; }
+.story-techniques { display: flex; flex-wrap: wrap; gap: 5px; }
+.story-event { padding: 5px 7px; border: 0; border-radius: 4px; background: #11233c; display: grid; grid-template-columns: 82px 130px minmax(0, 1fr); gap: 8px; text-align: left; font: 10px var(--mono); }
+.story-event:hover { background: #183055; }
+.story-event time { color: #8a96a3; }
+.story-event code { color: #b6c0ca; font: inherit; overflow-wrap: anywhere; }
+.windows-row { padding: 8px 14px; border-top: 1px solid var(--line2); display: flex; align-items: center; gap: 8px; color: #8a96a3; font-size: 11px; }
+.windows-row button { padding: 2px 4px; border: 0; background: transparent; color: #7fc3f3; font-size: 11px; }
+.windows-row button:hover { text-decoration: underline; }
+.story-step:last-child { border-bottom: 0; }
+.windows-row.boxed { margin-bottom: 11px; border: 1px solid var(--line); border-radius: 7px; background: #101f33e8; }
+.story-windows { padding: 0 14px 10px; display: grid; gap: 2px; max-height: 260px; overflow-y: auto; }
+.story-windows button { padding: 4px 6px; border: 0; border-radius: 4px; background: transparent; display: flex; align-items: baseline; gap: 7px; text-align: left; font-size: 11px; }
+.story-windows button:hover { background: #16294a; }
+.story-windows svg { flex: none; align-self: center; color: #5aa889; }
+.story-windows b { flex: none; color: #c3ccd6; font-weight: 600; }
+.story-windows span { color: #8a96a3; font-size: 10.5px; overflow-wrap: anywhere; }
+.story-matrix { padding: 13px 14px 15px; border-top: 1px solid var(--line); }
+.story-matrix h3 { margin: 0 0 10px; color: #a9b5c1; font-size: 11.5px; }
+.story-matrix > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 8px; }
+.story-matrix > div > div { display: grid; align-content: start; gap: 5px; }
+.story-matrix h4 { margin: 0; padding-bottom: 5px; border-bottom: 1px solid var(--line); color: #dbe3ea; font-size: 10.5px; }
+.matrix-cell { padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--cell) 38%, transparent); border-radius: 4px; background: color-mix(in srgb, var(--cell) 9%, transparent); color: #c3ccd6; display: grid; gap: 2px; text-align: left; font-size: 10px; line-height: 1.35; --cell: #8190a0; }
+.matrix-cell b { color: var(--cell); font: 600 9.5px var(--mono); }
+.matrix-cell:hover, .matrix-cell[aria-pressed="true"] { border-color: var(--cell); background: color-mix(in srgb, var(--cell) 20%, transparent); }
+.cell-low { --cell: #6eb7dc; }
+.cell-medium { --cell: #e5b75c; }
+.cell-high { --cell: #ee876f; }
+.cell-critical { --cell: #ff667c; }
+@media (max-width: 1120px) {
+  .story-row { grid-template-columns: 44px 26px minmax(0, 1fr) 62px 14px; }
+  .story-mitre { grid-column: 3; grid-row: 2; justify-content: flex-start; max-width: none; }
+  .story-evidence { padding-left: 14px; }
+}
+.center-column > .metric-strip { padding: 0; margin: 0 0 11px; }

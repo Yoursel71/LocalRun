@@ -48,6 +48,7 @@ import type {
   ProcessProfileSummary,
   RootProcess,
   Severity,
+  Story,
   Summary,
   TriageResponse,
   Verdict,
@@ -57,6 +58,7 @@ import type {
 } from "./types";
 import {
   SeverityBadge,
+  WindowsHiddenRow,
   downloadFile,
   fetchJSON,
   formatDate,
@@ -65,9 +67,10 @@ import {
   targetOf,
   tones,
 } from "./ui";
-import { isRecording, setRecording } from "./recording";
+import { isRecording, maskReport, setRecording } from "./recording";
 import ProcessTreePanel from "./components/ProcessTree";
 import ProcessDetailsPanel from "./components/ProcessDetails";
+import WhatHappened from "./components/WhatHappened";
 import {
   CommandExecutionsPanel,
   GroupedFilePanel,
@@ -167,7 +170,9 @@ export default function App() {
     [rootProcess, setRootProcess] = useState<RootProcess | null>(null),
     [yaraMatches, setYaraMatches] = useState<YaraMatch[]>([]),
     [yaraStatus, setYaraStatus] = useState<YaraStatus | null>(null),
-    [categorySignals, setCategorySignals] = useState<CategorySignal[]>([]);
+    [categorySignals, setCategorySignals] = useState<CategorySignal[]>([]),
+    [story, setStory] = useState<Story | null>(null),
+    [showWindows, setShowWindows] = useState(false);
   const [view, setView] = useState<View>("overview"),
     [source, setSource] = useState("all"),
     [query, setQuery] = useState(""),
@@ -217,6 +222,7 @@ export default function App() {
     if (initial) {
       setLoading(true);
       setEvents([]);
+      setStory(null);
       lastEventId.current = 0;
       setRegistryRaw(false);
     }
@@ -294,6 +300,7 @@ export default function App() {
         setYaraMatches(triage.yara_matches);
         setYaraStatus(triage.yara_status);
         setCategorySignals(triage.category_signals || []);
+        setStory(triage.story);
       })
       .catch((e) => setError(e.message));
   }, [analysisId, triageReload]);
@@ -367,9 +374,71 @@ export default function App() {
       () =>
         profiles.filter(
           (item) =>
-            item.display_class === "trusted" || item.display_class === "background",
+            !item.windows_normal &&
+            (item.display_class === "trusted" || item.display_class === "background"),
         ).length,
       [profiles],
+    );
+  // Lists leave out verified Windows processes until asked. Raw event tables keep them.
+  const windowsPids = useMemo(
+      () => new Set(profiles.filter((item) => item.windows_normal).map((item) => item.pid)),
+      [profiles],
+    ),
+    listProfiles = useMemo(
+      () => (showWindows ? profiles : profiles.filter((item) => !item.windows_normal)),
+      [profiles, showWindows],
+    ),
+    listEvents = useMemo(
+      () =>
+        showWindows
+          ? visible
+          : visible.filter((item) => !item.process_pid || !windowsPids.has(item.process_pid)),
+      [visible, windowsPids, showWindows],
+    );
+  const toggleWindows = () => setShowWindows((value) => !value),
+    metrics = (
+      <section className="metric-strip">
+        <Metric
+          icon={Activity}
+          label="NORMALIZED EVENTS"
+          value={
+            verdict?.normalized_event_count ?? summary?.total_events ?? 0
+          }
+          color="#7b8fa6"
+        />
+        <Metric
+          icon={ShieldAlert}
+          label="FINDINGS"
+          value={findingTotal}
+          color="#f07d70"
+        />
+        <Metric
+          icon={AlertTriangle}
+          label="HIGH / CRITICAL"
+          value={verdict?.high_critical_findings || 0}
+          color="#f0b84c"
+        />
+        <Metric
+          icon={TerminalSquare}
+          label="SUSPICIOUS PROCESSES"
+          value={verdict?.suspicious_processes || 0}
+          color="#ad8cff"
+        />
+        <Metric
+          icon={Globe2}
+          label="IOC OBJECTS"
+          value={iocs.length}
+          color="#3bc89b"
+        />
+      </section>
+    ),
+    windowsRow = (
+      <WindowsHiddenRow
+        boxed
+        count={windowsPids.size}
+        showing={showWindows}
+        onToggle={toggleWindows}
+      />
     );
 
   function openProcess(pid: number) {
@@ -436,6 +505,7 @@ export default function App() {
     setLab(null);
     setAnalyses([]);
     setVerdict(null);
+    setStory(null);
     setRootProcess(null);
     setProcessPid(null);
     setSelectedEvent(null);
@@ -503,6 +573,17 @@ export default function App() {
     if (view === "overview")
       return (
         <>
+          <WhatHappened
+            analysisId={analysisId}
+            story={story}
+            profiles={profiles}
+            profileMap={profileMap}
+            showWindows={showWindows}
+            onToggleWindows={toggleWindows}
+            onOpenProcess={openProcess}
+            onSelectEvent={setSelectedEvent}
+          />
+          {metrics}
           <VerdictPanel
             verdict={verdict}
             rootProcess={rootProcess}
@@ -554,6 +635,8 @@ export default function App() {
             selectedPid={processPid}
             onSelect={setProcessPid}
             onMarkSample={markSample}
+            showWindows={showWindows}
+            onToggleWindows={toggleWindows}
           />
           {selectedProfile && analysisId ? (
             <ProcessDetailsPanel
@@ -586,7 +669,8 @@ export default function App() {
     if (view === "commands")
       return (
         <>
-          <CommandExecutionsPanel profiles={profiles} onSelect={openProcess} />
+          <CommandExecutionsPanel profiles={listProfiles} onSelect={openProcess} />
+          {windowsRow}
           <EventTable
             events={visible}
             loading={loading}
@@ -602,10 +686,11 @@ export default function App() {
       return (
         <>
           <GroupedFilePanel
-            events={visible}
+            events={listEvents}
             profileMap={profileMap}
             onSelect={openProcess}
           />
+          {windowsRow}
           <EventTable
             events={visible}
             loading={loading}
@@ -621,10 +706,11 @@ export default function App() {
       return (
         <>
           <NetworkByProcessPanel
-            profiles={profiles}
+            profiles={listProfiles}
             kind={view}
             onSelect={openProcess}
           />
+          {windowsRow}
           <Timeline events={visible} />
           <EventTable
             events={visible}
@@ -646,7 +732,8 @@ export default function App() {
             raw={registryRaw}
             onToggleRaw={() => setRegistryRaw((value) => !value)}
           />
-          <GroupedRegistryPanel events={visible} onSelect={openProcess} />
+          <GroupedRegistryPanel events={listEvents} onSelect={openProcess} />
+          {windowsRow}
           <EventTable
             events={visible}
             loading={loading}
@@ -703,23 +790,27 @@ export default function App() {
     if (view === "iocs") return <IocExplorer iocs={iocs} onSelect={openProcess} />;
     if (view === "yara")
       return (
-        <SignaturePanel
-          profiles={profiles}
-          matches={yaraMatches}
-          status={yaraStatus}
-          onSelect={openProcess}
-        />
+        <>
+          <SignaturePanel
+            profiles={listProfiles}
+            matches={yaraMatches}
+            status={yaraStatus}
+            onSelect={openProcess}
+          />
+          {windowsRow}
+        </>
       );
     if (view === "timeline")
       return (
         <>
           <AttackTimeline
-            events={visible}
-            profiles={profiles}
+            events={listEvents}
+            profiles={listProfiles}
             onSelect={openProcess}
           />
+          {windowsRow}
           <InvestigationTimeline
-            events={visible}
+            events={listEvents}
             findings={visibleFindings}
             severity={timelineSeverity}
             setSeverity={setTimelineSeverity}
@@ -892,6 +983,7 @@ export default function App() {
                         downloadFile(
                           `${API}/analyses/${analysisId}/report?format=markdown`,
                           "localrun-report.md",
+                          recording ? maskReport : undefined,
                         ).catch((e) => setError(e.message));
                       setExportOpen(false);
                     }}
@@ -981,40 +1073,7 @@ export default function App() {
             </div>
           </div>
         </section>
-        <section className="metric-strip">
-          <Metric
-            icon={Activity}
-            label="NORMALIZED EVENTS"
-            value={
-              verdict?.normalized_event_count ?? summary?.total_events ?? 0
-            }
-            color="#7b8fa6"
-          />
-          <Metric
-            icon={ShieldAlert}
-            label="FINDINGS"
-            value={findingTotal}
-            color="#f07d70"
-          />
-          <Metric
-            icon={AlertTriangle}
-            label="HIGH / CRITICAL"
-            value={verdict?.high_critical_findings || 0}
-            color="#f0b84c"
-          />
-          <Metric
-            icon={TerminalSquare}
-            label="SUSPICIOUS PROCESSES"
-            value={verdict?.suspicious_processes || 0}
-            color="#ad8cff"
-          />
-          <Metric
-            icon={Globe2}
-            label="IOC OBJECTS"
-            value={iocs.length}
-            color="#3bc89b"
-          />
-        </section>
+        {view !== "overview" && metrics}
         {error && (
           <div className="error-banner">
             <Info size={15} />
@@ -1051,6 +1110,8 @@ export default function App() {
                 selectedPid={processPid}
                 onSelect={setProcessPid}
                 onMarkSample={markSample}
+                showWindows={showWindows}
+                onToggleWindows={toggleWindows}
               />
             )}
             <IocPanel iocs={iocs} />
@@ -1153,7 +1214,7 @@ function VerdictPanel({
       </div>
       <div className="verdict-side-facts">
         <div><span>YARA</span><b>{yaraCount} match{yaraCount === 1 ? "" : "es"}</b></div>
-        <div><span>Background</span><b>{backgroundObservations.toLocaleString()} observations collapsed</b><small>{trustedProcessesHidden.toLocaleString()} trusted system processes hidden</small></div>
+        <div><span>Background</span><b>{backgroundObservations.toLocaleString()} observations collapsed</b><small>{trustedProcessesHidden.toLocaleString()} trusted or inactive processes collapsed</small></div>
         <button className="quiet-button" onClick={onToggleBackground}>{showingBackground ? "Hide background" : "Show background"}</button>
       </div>
     </div>

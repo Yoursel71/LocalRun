@@ -67,6 +67,7 @@ export function AttackTimeline({
       .filter(
         ({ profile }) =>
           !profile ||
+          profile.windows_normal || // present only after "Show"
           ["sample", "suspicious", "active"].includes(profile.display_class),
       )
       .sort((a, b) => {
