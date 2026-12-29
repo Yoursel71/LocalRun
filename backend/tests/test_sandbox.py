@@ -19,7 +19,7 @@ from localrun.sandbox.controller import ControllerStatus, UnavailableController
 from localrun.sandbox.gateway import GuestGateway
 from localrun.sandbox.isolation import EXPECTED, evaluate
 from localrun.sandbox.manager import RunManager, RunRefused, Timings
-from localrun.sandbox.samples import SampleRejected, SampleWriter, clean_file_name, private_dir
+from localrun.sandbox.samples import SampleRejected, SampleWriter, clean_file_name, private_dir, socket_dir
 
 GOOD = [{"name": name, "reachable": allowed, "status": 403 if name == "dashboard_refused" else None} for name, (_label, allowed) in EXPECTED.items()]
 PNG = b"\x89PNG fake "
@@ -165,6 +165,7 @@ def test_a_complete_run(sandbox, client, tmp_path):
     if os.name == "posix":
         assert stat.S_IMODE(stored[0].stat().st_mode) == 0o600
     assert controller.machines == {} and not (runs.root / "runs" / run_id / "work").exists()
+    assert not socket_dir(run_id).exists()
     # The result is an ordinary analysis with the opened file as its root.
     analysis = next(item for item in client.get("/api/analyses").json() if item["id"] == run["analysis_id"])
     assert (analysis["name"], analysis["root_process_pid"]) == ("tool.exe", 4242)
@@ -284,6 +285,7 @@ def test_a_machine_that_cannot_be_removed_blocks_new_runs(sandbox, client):
     client.post(f"/api/runs/{run_id}/stop")
     run = wait_for(client, run_id, "failed", "finished")
     assert run["state"] == "failed" and "could not be removed" in run["error"]
+    assert not socket_dir(run_id).exists()
     assert not client.get("/api/sandbox").json()["ready"] and client.post("/api/sandbox/self-test").status_code == 409
     controller.fail_destroy = False
     runs.recover()

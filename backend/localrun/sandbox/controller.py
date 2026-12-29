@@ -18,6 +18,7 @@ class VmRun:
     run_id: str
     directory: Path  # private to this run and deleted with it
     media: Path
+    sockets: Path  # short path for Unix sockets, which cannot exceed 107 characters
 
 
 class VmController(Protocol):

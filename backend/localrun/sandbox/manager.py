@@ -22,7 +22,7 @@ from ..db import SessionLocal
 from ..models import Analysis, LabContext, SandboxRun
 from . import isolation
 from .controller import VmController, VmRun
-from .samples import StoredSample, build_run_iso, private_dir, sandbox_path
+from .samples import StoredSample, build_run_iso, private_dir, sandbox_path, socket_dir
 
 log = logging.getLogger("localrun.sandbox")
 
@@ -117,6 +117,7 @@ class RunManager:
         try:
             for run_id in identifiers:
                 self.controller.destroy(run_id)
+                shutil.rmtree(socket_dir(run_id), ignore_errors=True)
             self.controller.cleanup_leftovers()
             for work in ((self._root or sandbox_path()) / "runs").glob("*/work"):
                 shutil.rmtree(work)
@@ -300,16 +301,18 @@ class RunManager:
         outcome, error = "failed", None
         directory = self._directory(active.run_id)
         work = directory / "work"
+        sockets = socket_dir(active.run_id)
         try:
             self._update(active.run_id, state="preparing")
             private_dir(directory.parent)
             private_dir(directory)
             private_dir(work)
+            sockets.mkdir(mode=0o700)  # fails if something else already owns the name
             media = self._make_media(active, work)
             if active.stop:
                 raise _Cancelled
-            with self.gateway(work):
-                self.controller.start(VmRun(active.run_id, work, media))
+            with self.gateway(sockets):
+                self.controller.start(VmRun(active.run_id, work, media, sockets))
                 self._update(active.run_id, state="testing_isolation")
                 self._wait(active, lambda: active.checks is not None, self.timings.boot, "Windows did not report its self-test in time.")
                 self._update(active.run_id, isolation_json=json.dumps(active.checks))
@@ -335,6 +338,7 @@ class RunManager:
                 log.exception("removing the virtual machine failed")
                 self._leftover = "The last virtual machine could not be removed. New runs are blocked until it is."
                 outcome, error = "failed", self._leftover
+            shutil.rmtree(sockets, ignore_errors=True)
             # The final state is written last, so "finished" means that nothing remains.
             try:
                 self._update(active.run_id, state=outcome, error=error, finished_at=_now(), deadline_at=None)

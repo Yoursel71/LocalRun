@@ -7,6 +7,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,12 @@ def private_dir(path: Path) -> Path:
     resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
     resolved.chmod(0o700)
     return resolved
+
+
+def socket_dir(run_id: str) -> Path:
+    """Short, owner-only, and in memory where the system offers it."""
+    base = os.getenv("XDG_RUNTIME_DIR")
+    return Path(base if base and Path(base).is_dir() else tempfile.gettempdir()) / f"localrun-{run_id[:13]}"
 
 
 def clean_file_name(name: str) -> str:
