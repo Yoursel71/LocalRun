@@ -88,6 +88,7 @@ def test_low_space_and_memory_are_said_before_a_run(tmp_path, monkeypatch):
     monkeypatch.setattr(qemu.shutil, "which", lambda name: name)
     monkeypatch.setattr(qemu.os, "access", lambda *_: True)
     monkeypatch.setattr(qemu, "available_memory", lambda: 1024**3)
+    monkeypatch.setattr(qemu, "RUN_SPACE", 1)
     assert "memory" in controller.status().reason
     monkeypatch.setattr(qemu, "RUN_SPACE", 10**18)
     assert "disk space" in controller.status().reason
@@ -102,7 +103,8 @@ def test_every_run_gets_its_own_copy_and_the_image_stays_clean(tmp_path, monkeyp
         pid = 0
         def poll(self): return None
 
-    def launch(readable, writable, tpm, sockets, command, errors):
+    def launch(readable, writable, tpm, sockets, command, errors, largest_file):
+        assert largest_file == qemu.RUN_SPACE
         commands.append((readable, writable, tpm, command))
         (sockets / "vnc.sock").touch()
         return Machine()
@@ -117,6 +119,21 @@ def test_every_run_gets_its_own_copy_and_the_image_stays_clean(tmp_path, monkeyp
     assert not any(str(controller.image.directory) in word for word in command)
     (run.directory / "vars.fd").write_text("changed")  # the copy is writable, the original is not
     assert controller.image.variables.read_text() == "vars"
+
+
+def test_a_sample_cannot_fill_the_disk_of_this_computer(tmp_path, monkeypatch):
+    """The real launch script, with stand-ins for the TPM and QEMU."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "swtpm").write_text("#!/bin/sh\n")
+    (tools / "qemu-system-x86_64").write_text('#!/bin/sh\nhead -c 3000000 /dev/zero > "$1"\necho still running > "$2"\n')
+    for tool in tools.iterdir(): tool.chmod(0o755)
+    monkeypatch.setattr(qemu, "_LAUNCH", qemu._LAUNCH.replace(qemu.TOOLS, str(tools)).replace("seq 100", "seq 1"))
+    monkeypatch.setattr(qemu, "flatpak", lambda *words, **_folders: list(words))
+    disk, note = tmp_path / "overlay", tmp_path / "note"
+    for limit, size in ((1024 * 1024, 1024 * 1024), (None, 3000000)):
+        qemu.launch((), (), tmp_path, tmp_path, [str(disk), str(note)], tmp_path / "log", limit).wait(10)
+        assert disk.stat().st_size == size and note.read_text() == "still running\n"
 
 
 def test_cleanup_ends_only_our_own_machines(tmp_path):

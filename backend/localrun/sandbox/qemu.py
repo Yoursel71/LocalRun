@@ -30,12 +30,14 @@ FIRMWARE = "/app/lib/extensions/Qemu/share/qemu/edk2-x86_64-secure-code.fd"
 FIRMWARE_VARS = "/app/lib/extensions/Qemu/share/qemu/edk2-i386-vars.fd"
 MAC = "52:54:00:10:10:02"
 MEMORY_MB, CPUS = 6144, 4
-# What one run may need: the overlay grows with everything the guest writes.
+# What one run may use. The overlay grows with everything the guest writes, and the kernel
+# refuses to let it grow past this, so a sample cannot fill the disk of this computer.
 RUN_SPACE, RUN_MEMORY = 15 * 10**9, (MEMORY_MB + 1024) * 1024**2
 
-# $1 TPM state, $2 TPM socket, the rest is the QEMU command line.
+# $1 TPM state, $2 TPM socket, $3 largest file in blocks of 512 bytes, the rest is the QEMU
+# command line. With XFSZ ignored, a write past the limit fails instead of ending QEMU.
 _LAUNCH = (
-    f'state="$1"; tpm="$2"; shift 2; "{TOOLS}/swtpm" socket --tpm2 --tpmstate dir="$state" --ctrl type=unixio,path="$tpm" --terminate & '
+    f'state="$1"; tpm="$2"; trap "" XFSZ; ulimit -f "$3" || exit 1; shift 3; "{TOOLS}/swtpm" socket --tpm2 --tpmstate dir="$state" --ctrl type=unixio,path="$tpm" --terminate & '
     'for _ in $(seq 100); do [ -S "$tpm" ] && break; sleep 0.05; done; '
     f'exec "{TOOLS}/qemu-system-x86_64" "$@"'
 )
@@ -114,8 +116,9 @@ def qemu_arguments(*, name: str, serial: str, disk: Path, variables: Path, socke
     return arguments
 
 
-def launch(image_paths: tuple[Path, ...], folders: tuple[Path, ...], tpm: Path, sockets: Path, arguments: list[str], errors: Path) -> subprocess.Popen:
-    command = flatpak("sh", "-c", _LAUNCH, "sh", str(tpm), str(sockets / "tpm.sock"), *arguments, readable=image_paths, writable=folders)
+def launch(image_paths: tuple[Path, ...], folders: tuple[Path, ...], tpm: Path, sockets: Path, arguments: list[str], errors: Path, largest_file: int | None = None) -> subprocess.Popen:
+    blocks = str(largest_file // 512) if largest_file else "unlimited"
+    command = flatpak("sh", "-c", _LAUNCH, "sh", str(tpm), str(sockets / "tpm.sock"), blocks, *arguments, readable=image_paths, writable=folders)
     with errors.open("wb") as output:
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
 
@@ -233,7 +236,7 @@ class QemuController:
         shutil.copyfile(self.image.variables, variables)
         shutil.copytree(self.image.tpm, tpm, dirs_exist_ok=True, copy_function=shutil.copyfile)
         arguments = qemu_arguments(name=f"{self.prefix}{run.run_id}", serial=info["serial"], disk=overlay, variables=variables, sockets=run.sockets, discs=[run.media], gateway=run.sockets / "agent.sock")
-        process = launch((self.image.directory,), (run.directory, run.sockets), tpm, run.sockets, arguments, run.directory / "qemu.log")
+        process = launch((self.image.directory,), (run.directory, run.sockets), tpm, run.sockets, arguments, run.directory / "qemu.log", RUN_SPACE)
         self.machines[run.run_id] = (process, run)
         deadline = time.monotonic() + 20
         while not (run.sockets / "vnc.sock").exists():
