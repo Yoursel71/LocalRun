@@ -11,7 +11,10 @@ import {
   Pin,
   Play,
   ScrollText,
+  Search,
+  ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Syringe,
   Trash2,
 } from "lucide-react";
@@ -35,7 +38,10 @@ import {
 const ICONS: Record<StoryKind, typeof Play> = {
   execution: Play,
   persistence: Pin,
+  defense: ShieldOff,
+  privilege: ShieldAlert,
   credentials: KeyRound,
+  discovery: Search,
   network: Globe2,
   file: FilePlus2,
   impact: Flame,

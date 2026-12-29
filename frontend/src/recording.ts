@@ -118,9 +118,10 @@ function walk(value: unknown, key = ""): unknown {
   return value;
 }
 
-// The Markdown report is plain text from the backend, with defanged ("a[.]b") indicators
-// and escaped underscores ("lab\_user") that would otherwise hide known names.
-export function maskReport(report: string) {
+// Downloads built by the backend. The Markdown report is plain text from the backend, with defanged ("a[.]b") indicators
+// and escaped underscores ("lab\_user") that would otherwise hide known names. Sigma rules
+// carry the case name, file names, and registry paths.
+export function maskDownload(report: string) {
   if (!active) return report;
   const text = report.replaceAll("[.]", ".").replaceAll("\\_", "_");
   for (const [, value] of text.matchAll(/^\| domain \| `([^`]+)`/gm))

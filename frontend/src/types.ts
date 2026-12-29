@@ -170,7 +170,10 @@ export interface TriageResponse {
 export type StoryKind =
   | "execution"
   | "persistence"
+  | "defense"
+  | "privilege"
   | "credentials"
+  | "discovery"
   | "network"
   | "file"
   | "impact"
