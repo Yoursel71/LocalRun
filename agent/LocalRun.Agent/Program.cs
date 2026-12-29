@@ -12,7 +12,9 @@ internal static class Program
         var outputRoot = Option(args, "--output") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LocalRun", "captures");
         var endpointText = Option(args, "--endpoint") ?? Environment.GetEnvironmentVariable("LOCALRUN_ENDPOINT") ?? "http://192.168.56.1:8000/";
         var token = Option(args, "--token") ?? Environment.GetEnvironmentVariable("LOCALRUN_AGENT_TOKEN");
-        var sessionId = Guid.NewGuid().ToString();
+        var requestedSession = Option(args, "--session");
+        if (requestedSession is not null && !Guid.TryParse(requestedSession, out _)) { Console.Error.WriteLine("--session must be a GUID."); return 2; }
+        var sessionId = requestedSession ?? Guid.NewGuid().ToString();
         var sessionDirectory = Path.Combine(outputRoot, sessionId);
         Directory.CreateDirectory(sessionDirectory);
         var session = new SessionDescriptor(sessionId, Option(args, "--name") ?? $"Live capture · {Environment.MachineName}", Environment.MachineName, Version(), DateTimeOffset.UtcNow);
@@ -20,6 +22,9 @@ internal static class Program
 
         using var cancellation = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; cancellation.Cancel(); };
+        // A supervising process stops the capture by closing this pipe. Unlike a file or a
+        // console signal, nothing else in the guest can do that.
+        if (args.Contains("--stop-on-stdin")) _ = Task.Run(async () => { while (await Console.In.ReadLineAsync() is not null) { } cancellation.Cancel(); });
         using var buffer = new DurableEventBuffer(sessionDirectory, sessionId);
         void Emit(TelemetryEvent item) => buffer.Append(item);
 
@@ -83,5 +88,7 @@ internal static class Program
           --output PATH        Capture spool/export root
           --token TOKEN        Must match backend LOCALRUN_AGENT_TOKEN when configured
           --name NAME          Analysis name shown in the dashboard
+          --session GUID       Use this session identifier instead of a new one
+          --stop-on-stdin      Stop when standard input is closed
         """);
 }
