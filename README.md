@@ -2,7 +2,7 @@
 
 LocalRun is a self-contained, local Windows sandbox telemetry platform. A native C#/.NET guest agent captures activity inside an isolated analysis VM, buffers it safely, and streams normalized events to a FastAPI/SQLite backend and React dashboard.
 
-LocalRun is defensive analysis software. It does not execute samples, create payloads, evade analysis, or add persistence. The analyst remains responsible for starting and controlling software inside the isolated VM.
+LocalRun is defensive analysis software. It never executes a sample on the host, creates payloads, evades analysis, or adds persistence. Today the analyst starts software inside their own isolated VM; the [interactive sandbox](#interactive-sandbox-in-development) that will do this is not usable yet.
 
 ## Scope
 
@@ -11,7 +11,7 @@ LocalRun is a solid self-hosted sandbox for the common commodity-malware categor
 - **Scale.** No thousands of concurrent analyses, no fleet of pre-built VM images.
 - **Anti-evasion engineering.** LocalRun runs on real hardware, which sidesteps some sandbox-detection tricks, but there is no dedicated, ongoing effort here to counter sandbox-aware malware that goes dormant when it suspects analysis. That is a permanent, team-sized investment, not a feature.
 - **Malware family / config-extractor intelligence.** Detection output is behavioral categories (`rat`, `stealer`, `ransomware`, `worm`, `trojan_downloader`), not family attribution (e.g. "this is RedLine v1.3"). There is no database of prior samples behind it.
-- **Interactive live VM access, TLS decrypt, or memory dump download.** Possible future work; not implemented today.
+- **TLS decrypt or memory dump download.** Not implemented.
 
 Process injection is only partly visible, and keylogging and screen capture are not visible at all. The agent reports threads created in other processes and successful memory-read opens of LSASS. Memory writes, thread hijacking, and hollowing need an ETW provider that Windows reserves for Microsoft-signed ELAM drivers, and this project will not implement or document a way around that check: the same techniques are what real malware uses to blind EDR. Importing a Sysmon capture adds its `CreateRemoteThread`, `ProcessAccess`, and `ProcessTampering` events. The native parts were written and unit-tested on Linux and have not yet been checked against a real Windows capture.
 
@@ -338,11 +338,35 @@ dotnet build -c Release
 
 cd ..\LocalRun.Agent.Tests
 dotnet test -c Release
+
+cd ..\LocalRun.Runner.Tests
+dotnet test -c Release
 ```
 
-## Planned: interactive sandbox
+## Interactive sandbox (in development)
 
-[docs/interactive-sandbox-prompt.md](docs/interactive-sandbox-prompt.md) describes the next step: submit a file, watch it in a disposable Windows VM, and get the report.
+The goal: submit a file, watch it in a disposable Windows VM inside the dashboard, and get the report. The plan is in `docs/interactive-sandbox-prompt.md`.
+
+**It cannot analyze a file yet.** There is no Windows image and no code that boots one, so **New analysis** says that the sandbox is not set up and refuses submissions.
+
+| Part | State |
+| --- | --- |
+| Run state machine, time limits, cleanup after a crash (`backend/localrun/sandbox/`) | Written, tested with a fake VM |
+| Guest gateway, `Origin`/`Host` checks, desktop socket | Written, tested; the desktop socket was also tried with a real but empty QEMU screen |
+| New analysis dialog, live page, screenshots in the timeline | Written, checked the same way |
+| Guest runner (`agent/LocalRun.Runner`) | Unit-tested on Linux and cross-published for Windows; never started on Windows |
+| Windows image, VM controller, network rules | Not started |
+
+Rules the code enforces:
+
+- A submitted file is stored as `<sha256>.bin`, readable only by its owner, in `~/.local/share/localrun/sandbox` (`LOCALRUN_SANDBOX_DIR` changes it; a folder inside a Git repository is refused). LocalRun never opens or unpacks it on the host.
+- Submission stays disabled until the isolation self-test has passed since the host was last started. The test runs again before every file, and any failed or missing check ends the run.
+- The guest can reach only `/api/agent/*`, with a token made for that run and valid for one session.
+- The sandbox endpoints accept only this computer and the dashboard's own pages, even with `LOCALRUN_ALLOW_REMOTE_UI=1`.
+- The runner refuses to work unless a marker from the image, the VM's hardware serial number, and exactly one run disc agree.
+- One run at a time, 10 minutes at most. "Finished" is recorded only after the VM is gone; if it cannot be removed, new runs are blocked.
+
+Limits: a sample in the guest can read the run token and send false events about itself. The screen is not masked in recording view, so it starts blurred there. Submitted files and screenshots stay until you delete the folder above.
 
 ## Current limitations
 
@@ -359,4 +383,4 @@ dotnet test -c Release
 
 ## Dependencies and licenses
 
-No third-party source is copied into this repository. Runtime dependencies are consumed as packages or optional subprocesses: FastAPI (MIT), Uvicorn (BSD-3-Clause), SQLAlchemy (MIT), Pydantic (MIT), python-evtx (Apache-2.0), python-multipart (Apache-2.0), optional yara-python (Apache-2.0), Microsoft.Diagnostics.Tracing.TraceEvent (MIT), System.Diagnostics.EventLog (MIT), React (MIT), Vite (MIT), TypeScript (Apache-2.0), and lucide-react (ISC). Wireshark/tshark is used only by the optional PCAP adapter and is GPL-2.0-or-later.
+No third-party source is copied into this repository. Runtime dependencies are consumed as packages or optional subprocesses: FastAPI (MIT), Uvicorn (BSD-3-Clause), SQLAlchemy (MIT), Pydantic (MIT), python-evtx (Apache-2.0), python-multipart (Apache-2.0), optional yara-python (Apache-2.0), Microsoft.Diagnostics.Tracing.TraceEvent (MIT), System.Diagnostics.EventLog (MIT), React (MIT), Vite (MIT), TypeScript (Apache-2.0), lucide-react (ISC), and noVNC (MPL-2.0). Wireshark/tshark is used only by the optional PCAP adapter and is GPL-2.0-or-later.
