@@ -11,6 +11,7 @@ namespace LocalRun.Agent;
 
 internal sealed class EtwCollector : IDisposable
 {
+    private const string ProcessAuditProvider = "Microsoft-Windows-Kernel-Audit-API-Calls";
     private readonly Action<TelemetryEvent> emit;
     private readonly CancellationToken cancellationToken;
     private readonly int ownProcessId = Environment.ProcessId;
@@ -18,6 +19,11 @@ internal sealed class EtwCollector : IDisposable
     private readonly ConcurrentDictionary<string, byte> dnsEventNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly TelemetryCounters counters = new();
     private readonly FileTrustInspector trustInspector = new();
+    private readonly OncePerProcess sensitiveOpens = new();
+    private readonly OncePerProcess injections = new();
+    private readonly RemoteThreadFilter remoteThreads = new();
+    private readonly ConcurrentDictionary<int, string> processNames = new();
+    private int? lsassPid;
     private TraceEventSession? session;
     private Task? processingTask;
     private Task? diagnosticsTask;
@@ -37,17 +43,23 @@ internal sealed class EtwCollector : IDisposable
         session = new TraceEventSession($"LocalRun-{sessionId}") { StopOnDispose = true };
         session.EnableKernelProvider(
             KernelTraceEventParser.Keywords.Process |
+            KernelTraceEventParser.Keywords.Thread |
             KernelTraceEventParser.Keywords.ImageLoad |
             KernelTraceEventParser.Keywords.FileIO |
             KernelTraceEventParser.Keywords.FileIOInit |
             KernelTraceEventParser.Keywords.Registry |
             KernelTraceEventParser.Keywords.NetworkTCPIP);
         session.EnableProvider("Microsoft-Windows-DNS-Client", TraceEventLevel.Informational, ulong.MaxValue);
+        lsassPid = FindLsass();
+        // Reports OpenProcess calls. Undocumented by Microsoft, so its absence is not an error.
+        try { session.EnableProvider(ProcessAuditProvider, TraceEventLevel.Informational, ulong.MaxValue); }
+        catch (Exception exception) { Console.Error.WriteLine($"[warning] LSASS access is not monitored: {exception.Message}"); }
 
         var kernel = session.Source.Kernel;
         kernel.All += OnKernelEvent;
         kernel.ProcessStartGroup += data => HandleProcess(data, "create");
         kernel.ProcessEndGroup += data => HandleProcess(data, "terminate");
+        kernel.ThreadStart += HandleThreadStart;
         kernel.FileIOCreate += HandleFileCreate;
         kernel.FileIOFileCreate += data => HandleFile(data, "create");
         kernel.FileIOWrite += data => HandleFile(data, "write");
@@ -85,6 +97,7 @@ internal sealed class EtwCollector : IDisposable
 
     private void OnDynamicEvent(TraceEvent data)
     {
+        if (data.ProviderName.Equals(ProcessAuditProvider, StringComparison.OrdinalIgnoreCase)) { Handle(data, () => EmitLsassRead(data)); return; }
         if (!data.ProviderName.Equals("Microsoft-Windows-DNS-Client", StringComparison.OrdinalIgnoreCase)) return;
         try
         {
@@ -112,13 +125,48 @@ internal sealed class EtwCollector : IDisposable
     private void HandleNetwork(TraceEvent data, string protocol, string action) => Handle(data, () => EmitNetwork(data, protocol, action));
     private void HandleImage(TraceEvent data) => Handle(data, () => EmitImage(data));
 
+    private void HandleThreadStart(ThreadTraceData data)
+    {
+        // Every thread passes through the filter so that first threads are consumed.
+        if (!remoteThreads.IsRemote(data.ProcessID, data.ParentProcessID) || data.ParentProcessID == ownProcessId) return;
+        Handle(data, () => EmitInjection(data, "remote_thread", data.ParentProcessID, data.ProcessID, null));
+    }
+
+    private void EmitLsassRead(TraceEvent data)
+    {
+        const int openProcess = 5;
+        if ((int)data.ID != openProcess || Integer(data, "TargetProcessId") is not { } target) return;
+        var access = Number(data, "DesiredAccess") ?? 0;
+        if (LsassAccess.IsMemoryRead(target, lsassPid, data.ProcessID, access, Number(data, "ReturnCode") ?? -1))
+            EmitInjection(data, "process_access", data.ProcessID, target, $"0x{access:x}");
+    }
+
+    private void EmitInjection(TraceEvent data, string action, int source, int target, string? access)
+    {
+        if (!injections.First(source, $"{action}|{target}")) return;
+        var targetName = processNames.GetValueOrDefault(target) ?? (target == lsassPid ? "lsass.exe" : null);
+        Publish(new TelemetryEvent
+        {
+            Timestamp = Timestamp(data), Category = "injection", Action = action, ProcessId = source,
+            ProcessName = processNames.GetValueOrDefault(source), Path = targetName ?? $"pid:{target}",
+            Metadata = new() { ["target_pid"] = target, ["target_image"] = targetName, ["granted_access"] = access, ["etw_event"] = data.EventName }
+        });
+    }
+
+    private static int? FindLsass()
+    {
+        var found = Process.GetProcessesByName("lsass");
+        try { return found.FirstOrDefault()?.Id; }
+        finally { foreach (var process in found) process.Dispose(); }
+    }
+
     private void HandleFileCreate(FileIOCreateTraceData data)
     {
         Handle(data, () =>
         {
             if (data.CreateDisposition != CreateDisposition.OPEN_EXISTING)
                 EmitFile(data, "create");
-            else if (SensitiveFileTargets.IsSensitive(data.FileName))
+            else if (SensitiveFileTargets.IsSensitive(data.FileName) && sensitiveOpens.First(data.ProcessID, data.FileName))
                 EmitFile(data, "open_sensitive");
         });
     }
@@ -146,6 +194,22 @@ internal sealed class EtwCollector : IDisposable
             }
         }
         var name = Path.GetFileName(path) is { Length: > 0 } fileName ? fileName : data.ProcessName;
+        if (pid is { } current)
+        {
+            if (action == "create")
+            {
+                if (name is not null) processNames[current] = name;
+                // The rundown lists processes that already have their threads.
+                if (!data.EventName.Contains("DCStart", StringComparison.OrdinalIgnoreCase)) remoteThreads.ProcessStarted(current);
+            }
+            else
+            {
+                processNames.TryRemove(current, out _);
+                remoteThreads.ProcessEnded(current);
+                sensitiveOpens.Forget(current);
+                injections.Forget(current);
+            }
+        }
         Publish(new TelemetryEvent
         {
             Timestamp = Timestamp(data), Category = "process", Action = action,
@@ -183,6 +247,11 @@ internal sealed class EtwCollector : IDisposable
             ProcessId = ValidPid(data.ProcessID), ProcessName = data.ProcessName, RegistryKey = key,
             Metadata = new() { ["value_name"] = valueName, ["etw_event"] = eventName }
         };
+        if (action == "modify" && RegistryValueReader.TryRead(key, valueName) is { } written)
+        {
+            item.Metadata["data"] = written;
+            item.Metadata["data_read_back"] = true;
+        }
         Publish(item);
         if (IsPersistenceKey(key, valueName)) Publish(item with { EventId = Guid.NewGuid().ToString("N"), Category = "persistence" });
     }
@@ -298,6 +367,10 @@ internal sealed class EtwCollector : IDisposable
     private static int? ValidPid(int value) => value > 0 ? value : null;
     private static string? Text(TraceEvent data, params string[] names) => Value(data, names)?.ToString();
     private static int? Integer(TraceEvent data, params string[] names) => Value(data, names) is { } value && int.TryParse(value.ToString(), out var result) ? result : null;
+    private static long? Number(TraceEvent data, params string[] names) => Value(data, names) switch
+    {
+        int value => (uint)value, uint value => value, long value => value, ulong value => unchecked((long)value), _ => null,
+    };
     private static object? Value(TraceEvent data, params string[] names)
     {
         foreach (var name in names)

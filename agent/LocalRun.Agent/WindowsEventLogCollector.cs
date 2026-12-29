@@ -21,6 +21,20 @@ internal sealed class WindowsEventLogCollector : IDisposable
         {
             Console.Error.WriteLine($"Task Scheduler event channel is unavailable: {exception.Message}");
         }
+        foreach (var (channel, query) in new[]
+        {
+            ("System", WindowsLogMapper.SystemQuery), ("Security", WindowsLogMapper.SecurityQuery),
+            ("Microsoft-Windows-Windows Defender/Operational", WindowsLogMapper.DefenderQuery),
+            ("Microsoft-Windows-WMI-Activity/Operational", WindowsLogMapper.WmiQuery),
+        })
+        {
+            // A missing channel costs its own events, never the rest of the capture.
+            try { Watch(channel, query, OnMappedEvent); }
+            catch (Exception exception) when (exception is EventLogException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"{channel} event channel is unavailable: {exception.Message}");
+            }
+        }
     }
 
     private void Watch(string path, string xpath, Action<EventRecord> handler)
@@ -33,6 +47,12 @@ internal sealed class WindowsEventLogCollector : IDisposable
         };
         watcher.Enabled = true;
         watchers.Add(watcher);
+    }
+
+    private void OnMappedEvent(EventRecord record)
+    {
+        var timestamp = record.TimeCreated is { } time ? new DateTimeOffset(time.ToUniversalTime()) : DateTimeOffset.UtcNow;
+        if (WindowsLogMapper.Map(record.ToXml(), timestamp) is { } item) emit(item);
     }
 
     private void OnServiceEvent(EventRecord record)
