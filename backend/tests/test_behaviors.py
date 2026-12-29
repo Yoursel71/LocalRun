@@ -300,3 +300,24 @@ def test_an_older_stored_demo_is_refreshed_in_place():
     with SessionLocal() as db:
         assert db.query(NormalizedEvent).filter(NormalizedEvent.analysis_id == demo.id).count() == count
         assert db.query(Analysis).filter(Analysis.name == STEALER_DEMO_NAME).count() == 1
+
+
+def sysmon_wmi(event_id: int, operation: str, **fields: str):
+    from localrun.ingest.sysmon import event_from_xml
+    data = "".join(f"<Data Name='{name}'>{value}</Data>" for name, value in {"Operation": operation, "User": "LAB\\lab", **fields}.items())
+    return event_from_xml(
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+        f"<EventID>{event_id}</EventID><TimeCreated SystemTime='2026-08-21T12:00:12Z'/></System><EventData>{data}</EventData></Event>"
+    )
+
+
+def test_sysmon_wmi_subscription_is_one_finding():
+    rows = [
+        sysmon_wmi(19, "Created", Name="f", Query="SELECT * FROM x"), sysmon_wmi(20, "Created", Name="c", Destination="cmd.exe /c x"),
+        sysmon_wmi(21, "Created", Consumer='CommandLineEventConsumer.Name="c"', Filter='__EventFilter.Name="f"'),
+    ]
+    assert [row.action for row in rows] == ["filter_create", "consumer_create", "create"]
+    result = run("sysmon-wmi", sample(*rows))
+    assert sum(item.rule_id == "WMI_PERSISTENCE" for item in result.findings) == 1
+    removed = sysmon_wmi(21, "Deleted", Consumer='CommandLineEventConsumer.Name="c"')
+    assert "WMI_PERSISTENCE" not in rules(run("sysmon-wmi-removed", idle_windows() + [removed]))

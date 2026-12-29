@@ -117,6 +117,18 @@ def event_from_xml(xml: str) -> EventCreate | None:
             target=data.get("Image"),
             detail=data.get("Type"),
         )
+    if event_id in {"19", "20", "21"}:
+        # Filter, consumer, then the binding that makes them run. Only the binding is a
+        # working subscription, so only it is a "create"; the others are its details.
+        created = (data.get("Operation") or "").lower() == "created"
+        part = {"19": "filter_", "20": "consumer_", "21": ""}[event_id]
+        return EventCreate(
+            **base,
+            category="wmi",
+            action=part + ("create" if created else "delete"),
+            target=data.get("Consumer") or data.get("Name"),
+            detail=data.get("Destination") or data.get("Query") or data.get("Filter"),
+        )
     return None
 
 
