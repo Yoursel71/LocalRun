@@ -27,9 +27,10 @@ from .ingest import parse_autoruns_csv, parse_fakenet_log, parse_pcap, parse_pro
 from .models import AgentSession, Analysis, LabContext, NormalizedEvent
 from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport, RootProcessUpdate
 from .sandbox import routes as sandbox_routes
-from .sandbox.controller import UnavailableController
 from .sandbox.gateway import serve_guest
 from .sandbox.manager import RunManager, RunRefused
+from .sandbox.qemu import Image, QemuController
+from .sandbox.samples import sandbox_path
 from .seed import ensure_demo
 from .service import store_agent_events, store_analysis
 
@@ -78,7 +79,7 @@ app.add_middleware(
 )
 
 
-app.state.runs = RunManager(UnavailableController(), gateway=lambda directory: serve_guest(app, directory / "agent.sock"))
+app.state.runs = RunManager(QemuController(Image(sandbox_path() / "image")), gateway=lambda directory: serve_guest(app, directory / "agent.sock"))
 
 
 def _is_local_client(host: str | None) -> bool:
