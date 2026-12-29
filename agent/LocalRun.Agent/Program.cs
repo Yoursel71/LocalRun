@@ -30,18 +30,19 @@ internal static class Program
 
         BackendClient? backend = null;
         Task? sender = null;
-        if (!endpointText.Equals("off", StringComparison.OrdinalIgnoreCase))
-        {
-            backend = new BackendClient(new Uri(endpointText.EndsWith('/') ? endpointText : endpointText + "/"), token, session, buffer);
-            sender = backend.PumpAsync(cancellation.Token);
-        }
-
         try
         {
             using var etw = new EtwCollector(Emit, cancellation.Token);
             using var eventLogs = new WindowsEventLogCollector(Emit);
-            etw.Start(sessionId);
             eventLogs.Start();
+            etw.Start(sessionId);
+            // The sandbox opens the sample as soon as it hears of the session, so nothing is
+            // announced before every collector is running.
+            if (!endpointText.Equals("off", StringComparison.OrdinalIgnoreCase))
+            {
+                backend = new BackendClient(new Uri(endpointText.EndsWith('/') ? endpointText : endpointText + "/"), token, session, buffer);
+                sender = backend.PumpAsync(cancellation.Token);
+            }
             Console.WriteLine($"LocalRun capture started. Session: {sessionId}");
             Console.WriteLine($"Export: {sessionDirectory}");
             Console.WriteLine(endpointText.Equals("off", StringComparison.OrdinalIgnoreCase) ? "Backend streaming disabled." : $"Backend: {endpointText}");

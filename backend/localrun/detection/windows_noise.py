@@ -205,6 +205,8 @@ _DEFENDER_DRIVER = re.compile(r"\\programdata\\microsoft\\windows defender\\defi
 _WINDOWS_TASK = re.compile(r"^\\?(?:microsoft\\(?:windows|office|edgeupdate)\\|microsoftedgeupdate|onedrive )")
 # The class names that Windows makes up for Store apps, always written by its own AppX service.
 _STORE_APP_CLASS = re.compile(r"_classes\\appx[0-9a-hjkmnp-tv-z]{32}\\shell\\open\\command$")
+# PowerShell writes and deletes this at every start to learn whether scripts may run.
+_POLICY_PROBE = re.compile(r"\\temp\\(__psscriptpolicytest_[a-z0-9]{8}\.[a-z0-9]{3}\.psm?1)$")
 _SERVICING = {"system", "svchost", "tiworker", "trustedinstaller", "msmpeng", "mousocoreworker"} | {name[:-4] for name in _SIGNED_APPS}
 _WRITE_RULES = {"EXISTING_EXECUTABLE_MODIFIED", "FILE_TEMP_DROP", "FILE_TEMP_DLL", "FILE_APPDATA_DROP", "SCRIPT_CREATED", "EXECUTABLE_QUICK_DELETE"}
 _LOCATION_RULES = {"PROC_TEMP_EXEC", "PROC_APPDATA_EXEC", "PROC_USER_WRITABLE_EXEC", "USER_WRITABLE_NETWORK", "PROCESS_QUICK_NETWORK", "UNCOMMON_DEST_PORT", "REPEATED_DNS", "REGULAR_BEACON_INTERVAL", "DNS_NETWORK_CORRELATION"}
@@ -238,8 +240,12 @@ def suppress_windows_housekeeping(
         if event.category == "registry" and event.action == "create" and (name := _service_name(event.target)):
             new_services.add(name)
 
+    commands = " ".join((start.target or "").lower() for start in starts.values())
+
     def reason(item: Finding) -> str | None:
         path = _clean(item.target).lower()
+        if item.rule_id in _WRITE_RULES and _strip_exe((item.process_name or "").lower()) in {"powershell", "pwsh"} and (probe := _POLICY_PROBE.search(path)) and probe.group(1) not in commands:
+            return "PowerShell creates and deletes this test file at every start."
         trusted_actor = item.process_pid in trusted
         actor = _strip_exe((item.process_name or "").lower())
         before_sample = sample_start is None or item.timestamp < sample_start

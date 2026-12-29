@@ -26,6 +26,7 @@ internal sealed class EtwCollector : IDisposable
     private readonly SandboxRunner runner = SandboxRunner.Find();
     private readonly RegistryKeyNames keyNames = new();
     private readonly RepeatFilter registryRepeats = new(TimeSpan.FromSeconds(10));
+    private readonly RepeatFilter dnsRepeats = new(TimeSpan.FromSeconds(5));
     private readonly ConcurrentDictionary<int, string> processNames = new();
     private int? lsassPid;
     private TraceEventSession? session;
@@ -112,11 +113,13 @@ internal sealed class EtwCollector : IDisposable
             if (!EtwEventNameMatcher.IsDnsQueryEvent(data.EventName, (int)data.ID)) return;
             var domain = Text(data, "QueryName", "HostName", "Name", "DnsQueryName", "Query", "QueryString", "RecordName", "NodeName", "OriginalName");
             if (string.IsNullOrWhiteSpace(domain)) return;
+            // One lookup causes several events, some of them logged by the DNS service for its client.
+            var client = Integer(data, "ClientPID", "ClientProcessId", "ProcessId") ?? ValidPid(data.ProcessID);
+            if (client == ownProcessId || (client is { } asking && (runner.Is(asking) || dnsRepeats.IsRepeat(asking, domain, Timestamp(data))))) return;
             Publish(new TelemetryEvent
             {
-                Timestamp = Timestamp(data), Category = "dns", Action = "query",
-                ProcessId = Integer(data, "ClientPID", "ClientProcessId", "ProcessId") ?? ValidPid(data.ProcessID),
-                ProcessName = data.ProcessName, Domain = domain.Trim().TrimEnd('.'),
+                Timestamp = Timestamp(data), Category = "dns", Action = "query", ProcessId = client,
+                ProcessName = client is { } known && processNames.TryGetValue(known, out var name) ? name : data.ProcessName, Domain = domain.Trim().TrimEnd('.'),
                 Metadata = new() { ["event_name"] = data.EventName, ["event_id"] = data.ID }
             });
         }

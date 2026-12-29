@@ -233,3 +233,17 @@ def test_opening_a_run_key_is_not_an_autostart_entry():
     written = event(13, "registry", "modify", pid=1000, name="sample", target=key, detail='{"value_name":"x","etw_event":"Registry/SetValue"}')
     _id, result = result_for("noise-run-written", idle_windows() + [sample, *opened, written])
     assert "REG_PERSISTENCE" in {item.rule_id for item in result.findings}
+
+
+def test_the_powershell_policy_probe_is_not_a_dropped_script():
+    temp = r"C:\Users\lab\AppData\Local\Temp"
+    probe = rf"{temp}\__PSScriptPolicyTest_54aev4et.en5.ps1"
+    shell = process(10, 1000, 750, "powershell.exe", rf"{SYSTEM32}\WindowsPowerShell\v1.0\powershell.exe", target="powershell -NoProfile")
+    _id, result = result_for("noise-policy-probe", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=probe)])
+    assert not {"FILE_TEMP_DROP", "SCRIPT_CREATED"} & {item.rule_id for item in result.findings}
+    # Any other script, or one with this name that is then run, stays visible.
+    _id, result = result_for("noise-real-script", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=rf"{temp}\stage.ps1")])
+    assert "SCRIPT_CREATED" in {item.rule_id for item in result.findings}
+    runs = process(12, 1001, 1000, "powershell.exe", rf"{SYSTEM32}\WindowsPowerShell\v1.0\powershell.exe", target=f"powershell -File {probe}")
+    _id, result = result_for("noise-probe-run", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=probe), runs])
+    assert "SCRIPT_CREATED" in {item.rule_id for item in result.findings}
