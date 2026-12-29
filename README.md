@@ -76,6 +76,22 @@ A finding or score is an investigation aid, not automatic proof of malware. Ever
 
 Beyond the general-purpose rules above, LocalRun detects several specific behavior families, each with its own false-positive regression fixture: browser credential/cookie theft (T1555.003/T1539 -- non-owning process access to a browser's Login Data/Cookies/DPAPI master key, multi-browser enumeration, and access-then-egress); RAT-style command-and-control (a network-connected process spawning a shell, recurring receive-then-spawn patterns, and low-confidence regular beacon intervals); worm/self-replication (a file matching the sample's own hash written elsewhere, removable-drive or network-share writes, `autorun.inf` drops, and modification of a pre-existing executable); and ransomware (a high-volume, multi-directory rewrite burst, renaming many files to one new extension, high-entropy rewritten content, and ransom-note filenames -- corroboration is required before elevation, so an ordinary zip extraction or install does not read as ransomware). These roll up into independent `category_signals` (`rat`, `worm`, `ransomware`, `stealer`, `trojan_downloader`) with their own 0-100 confidence, never a single "is malware" flag -- real samples commonly trigger more than one category at once.
 
+### What happened
+
+The Overview opens with a short story of the capture: one summary sentence, then the steps in order, for example `00:12 padhelper.exe read saved Chrome passwords`. The backend (`backend/localrun/detection/story.py`) writes every sentence from a visible finding, and each step keeps the finding and event IDs behind it. Click a step to see those events and the process. If there is no finding, there is no sentence. Wording stays with what was recorded: a file was *read*, not *stolen*. Times count from the start of the sample when it is known.
+
+Steps carry [MITRE ATT&CK](https://attack.mitre.org/) techniques (Enterprise 20.2, `detection/mitre.py`), and the matrix shows only the techniques seen. Findings that match no technique on their own say so. A connection after reading browser data is not labelled Exfiltration, because the capture does not show what was sent.
+
+### Normal Windows processes
+
+Verified Windows processes are left out of the story and hidden in the lists, behind an "N normal Windows processes hidden · Show" row. Raw events are never deleted. The name alone never decides (`detection/windows_noise.py`):
+
+- the full path must be the one Windows uses for that file;
+- the parent, when recorded, must be the expected one and must itself be verified;
+- a signature, when recorded, must not contradict this. Windows files signed through a catalog can be reported as unsigned, so for well-known files path and parent can be enough. Core files such as `svchost.exe` are rejected if reported unsigned, and files that are not on the list need a valid Microsoft signature and a verified parent.
+
+These are never hidden: anything the sample started (including `powershell`, `cmd`, `rundll32`, `mshta`, `schtasks`), command interpreters, a process with a finding, a process that was injected into or loaded a module from a user-writable folder, and a file written during the capture. Injection is only visible with a Sysmon import.
+
 ## Process-centric investigation model
 
 Every analysis is materialized into one normalized `ProcessProfile` per observed PID, making the process the primary investigation object (see `backend/localrun/detection/profiles.py`). Each profile carries identity (pid/ppid/name/image path/command line/user/signature/hash), lifecycle state (running, terminated, or pre-existing), parent and child references, per-process behavior counters (files created/modified/deleted/executed, registry set/created/deleted, persistence events, DNS queries, network connections, command-interpreter events, services, scheduled tasks, module loads, children spawned), semantic command-line tags, a per-process behavior timeline, and a process verdict (Benign / No verdict / Suspicious / Malicious) with a 0–100 score.
@@ -86,10 +102,12 @@ Command execution is a first-class behavior. Script hosts and LOLBins (`cmd`, `p
 
 Triage API endpoints are available under each analysis:
 
-- `GET /api/analyses/{id}/triage` — retrieve findings, verdict, chains, process risks, process profiles, and IOCs from one cached analysis pass.
+- `GET /api/analyses/{id}/triage` — retrieve findings, verdict, chains, process risks, process profiles, IOCs, and the story from one cached analysis pass.
+- `GET /api/analyses/{id}/story` — the What happened story: headline, steps with finding and event IDs, and the ATT&CK matrix.
+- `GET /api/analyses/{id}/events?ids=1,2,3` — the exact events behind a step.
 - `GET /api/analyses/{id}/process-profiles` — list per-process profiles (add `relevant_only=true` to hide background/trusted noise).
 - `GET /api/analyses/{id}/process-profiles/{pid}` — retrieve one process with grouped files, registry, persistence, DNS, connections, modules, YARA hits, and its behavior timeline.
-- `GET /api/analyses/{id}/report?format=json|markdown` — a full analyst report (verdict, sample chain, per-process behavior, persistence, defanged key indicators, YARA); Markdown is downloadable.
+- `GET /api/analyses/{id}/report?format=json|markdown` — a full analyst report (what happened, verdict, sample chain, per-process behavior, persistence, defanged key indicators, YARA); Markdown is downloadable.
 - `GET /api/analyses/{id}/sigma?download=true` — Sigma-style detection rules derived from the analysis's confirmed behaviors, as JSON or a downloadable `.yml`.
 
 ### Enrichment and export (Phase 2)
@@ -184,7 +202,7 @@ The agent never launches a sample itself.
 
 A synthetic infostealer case (`DEMO: fake controller app`) is created on first start. It is hand-written telemetry with reserved addresses; no sample is included or needed.
 
-**Recording view** in the header enlarges the dashboard and masks user names, host names, IPs, domains, and hashes for screen capture. Masking is best effort: check the footage before publishing. The Events CSV is masked too, but the Markdown report and Sigma export are not.
+**Recording view** in the header enlarges the dashboard and masks user names, host names, IPs, domains, and hashes for screen capture. Masking is best effort: check the footage before publishing. The Events CSV and the Markdown report downloaded from this view are masked too, but the Sigma export is not.
 
 ## Buffering and offline export
 
@@ -206,6 +224,7 @@ Run `LocalRun.Agent.exe --help` for all agent options. `LOCALRUN_ENDPOINT` and `
 
 The dashboard provides:
 
+- A What happened story with evidence behind every step and a MITRE ATT&CK matrix of the techniques seen
 - Explainable overview score and top contributing findings
 - Suspicious-behavior triage and correlated behavior chains
 - Confidence, primary verdict reasons, and an expandable suppressed-background count
