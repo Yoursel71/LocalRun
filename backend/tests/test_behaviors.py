@@ -321,3 +321,13 @@ def test_sysmon_wmi_subscription_is_one_finding():
     assert sum(item.rule_id == "WMI_PERSISTENCE" for item in result.findings) == 1
     removed = sysmon_wmi(21, "Deleted", Consumer='CommandLineEventConsumer.Name="c"')
     assert "WMI_PERSISTENCE" not in rules(run("sysmon-wmi-removed", idle_windows() + [removed]))
+
+
+def test_new_event_categories_can_be_filtered():
+    from fastapi.testclient import TestClient
+    from localrun.main import app
+    analysis_id = create_analysis("new-categories", [event(12, category, "create", target="x") for category in ("defense", "account", "wmi")])
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        for category in ("defense", "account", "wmi"):
+            response = client.get(f"/api/analyses/{analysis_id}/events", params={"category": category})
+            assert response.status_code == 200 and [row["category"] for row in response.json()] == [category]
