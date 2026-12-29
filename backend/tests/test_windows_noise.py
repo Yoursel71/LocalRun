@@ -247,3 +247,13 @@ def test_the_powershell_policy_probe_is_not_a_dropped_script():
     runs = process(12, 1001, 1000, "powershell.exe", rf"{SYSTEM32}\WindowsPowerShell\v1.0\powershell.exe", target=f"powershell -File {probe}")
     _id, result = result_for("noise-probe-run", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=probe), runs])
     assert "SCRIPT_CREATED" in {item.rule_id for item in result.findings}
+
+
+def test_windows_security_registers_its_own_link():
+    rows = idle_windows() + [process(9, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED), process(10, 900, 500, "SecurityHealthService.exe")]
+    def write(at, pid, name, key): return event(at, "registry", "modify", pid=pid, name=name, target=rf"\REGISTRY\MACHINE\SOFTWARE\Classes\{key}\Shell\Open\Command", detail='{"value_name":"","etw_event":"Registry/SetValue"}')
+    _id, result = result_for("noise-security-link", rows + [write(11, 900, "SecurityHealthService", "WdMam")])
+    assert "REG_PERSISTENCE" not in {item.rule_id for item in result.findings}
+    for pid, name, key in ((900, "SecurityHealthService", "txtfile"), (1000, "sample", "WdMam")):
+        _id, result = result_for(f"noise-security-link-{pid}-{key}", rows + [write(11, pid, name, key)])
+        assert "REG_PERSISTENCE" in {item.rule_id for item in result.findings}

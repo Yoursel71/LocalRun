@@ -272,6 +272,8 @@ def suppress_windows_housekeeping(
                 return "Windows registered a file type or link for an installed app."
             if kind == "Shell open command" and actor == "svchost" and _STORE_APP_CLASS.search(path):
                 return "Windows registered a file type or link for an installed Store app."
+            if kind == "Shell open command" and actor == "securityhealthservice" and path.endswith(r"\software\classes\wdmam\shell\open\command"):
+                return "Windows Security registered its own link."
             if actor == "onedrive" and "onedrive" in f"{path} {item.evidence.get('detail') or ''}".lower():
                 return "OneDrive registered its own startup entry."
         if item.rule_id == "TASK_CREATED" and (item.process_pid is None or trusted_actor) and before_sample and _WINDOWS_TASK.match(path):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -13,13 +13,26 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class UtcDateTime(TypeDecorator):
+    """SQLite drops the time zone, and a browser takes a time without one for local time.
+    So every time is stored as UTC and says so when it is read."""
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return value.astimezone(timezone.utc) if value and value.tzinfo else value
+
+    def process_result_value(self, value, dialect):
+        return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
+
+
 class Analysis(Base):
     __tablename__ = "analyses"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     source_name: Mapped[str | None] = mapped_column(String(500))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
     root_process_pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     events: Mapped[list["NormalizedEvent"]] = relationship(cascade="all, delete-orphan")
     lab_context: Mapped["LabContext | None"] = relationship(cascade="all, delete-orphan", uselist=False)
@@ -36,11 +49,11 @@ class LabContext(Base):
     os_build: Mapped[str | None] = mapped_column(String(100))
     network_mode: Mapped[str] = mapped_column(String(30), default="unknown")
     checkpoint_name: Mapped[str | None] = mapped_column(String(255))
-    checkpoint_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checkpoint_created_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     sysmon_installed: Mapped[bool | None] = mapped_column(Boolean)
     sysmon_running: Mapped[bool | None] = mapped_column(Boolean)
     collector_versions_json: Mapped[str | None] = mapped_column(Text)
-    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    captured_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     raw_json: Mapped[str] = mapped_column(Text)
 
 
@@ -55,7 +68,7 @@ class NormalizedEvent(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     analysis_id: Mapped[int] = mapped_column(ForeignKey("analyses.id", ondelete="CASCADE"))
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    timestamp: Mapped[datetime] = mapped_column(UtcDateTime)
     source: Mapped[str] = mapped_column(String(40))
     category: Mapped[str] = mapped_column(String(40))
     action: Mapped[str] = mapped_column(String(100))
@@ -86,9 +99,9 @@ class AgentSession(Base):
     hostname: Mapped[str | None] = mapped_column(String(255))
     agent_version: Mapped[str | None] = mapped_column(String(50))
     status: Mapped[str] = mapped_column(String(20), default="capturing")
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    stopped_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
 
 
 class AgentEventReceipt(Base):
@@ -115,18 +128,16 @@ class SandboxRun(Base):
     boot_id: Mapped[str] = mapped_column(String(64))
     isolation_json: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    deadline_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
 
     def as_dict(self) -> dict:
-        def moment(value: datetime | None) -> datetime | None:
-            return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value  # SQLite drops the zone
         return {
             "id": self.id, "kind": self.kind, "state": self.state, "analysis_id": self.analysis_id,
             "file_name": self.file_name, "sha256": self.sha256, "size": self.size, "duration": self.duration,
             "isolation": json.loads(self.isolation_json) if self.isolation_json else [], "error": self.error,
-            "created_at": moment(self.created_at), "started_at": moment(self.started_at),
-            "deadline_at": moment(self.deadline_at), "finished_at": moment(self.finished_at),
+            "created_at": self.created_at, "started_at": self.started_at,
+            "deadline_at": self.deadline_at, "finished_at": self.finished_at,
         }
