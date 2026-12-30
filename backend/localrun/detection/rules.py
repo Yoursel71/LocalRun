@@ -10,7 +10,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ..models import NormalizedEvent
-from .baseline import ProcessTrust, is_runtime_dll
+from .baseline import ProcessTrust, in_onedrive_folder, is_runtime_dll
 from .beaconing import detect_beacon_candidates
 from .models import Finding, Severity
 
@@ -228,7 +228,7 @@ def _is_appdata(path: str) -> bool:
 
 
 def _is_user_writable(path: str) -> bool:
-    return _is_temp(path) or _is_appdata(path) or "\\users\\public\\" in path or "\\downloads\\" in path or "\\desktop\\" in path
+    return _is_temp(path) or _is_appdata(path) or "\\users\\public\\" in path or "\\downloads\\" in path or "\\desktop\\" in path or in_onedrive_folder(path)
 
 
 # Real anti-ransomware heuristics (Controlled Folder Access, CryptoDrop, RWGuard)
@@ -241,7 +241,7 @@ USER_CONTENT_DIRECTORIES = ("\\documents\\", "\\desktop\\", "\\pictures\\", "\\v
 
 
 def _is_user_content_path(path: str) -> bool:
-    return any(fragment in path for fragment in USER_CONTENT_DIRECTORIES)
+    return any(fragment in path for fragment in USER_CONTENT_DIRECTORIES) or in_onedrive_folder(path)
 
 
 def _extension(path: str) -> str:
@@ -368,6 +368,15 @@ def _registry_value_name(event: NormalizedEvent) -> str | None:
     return str(value).strip() if value is not None else None
 
 
+def event_persistence_kind(event: NormalizedEvent) -> str | None:
+    """Kernel ETW calls opening an existing key "create" too, and Windows opens Run keys at
+    every sign-in. Such an event has no value, and without one nothing starts."""
+    value = _registry_value_name(event)
+    if event.action == "create" and not value and "registry/create" in (event.detail or "").lower():
+        return None
+    return persistence_kind(event.target or "", value)
+
+
 def persistence_kind(target: str, value_name: str | None = None) -> str | None:
     """Classify specific persistence values without flagging whole registry subtrees."""
     path = "\\" + target.strip().replace("/", "\\").strip("\\").lower()
@@ -436,7 +445,7 @@ def collapse_findings(findings: list[Finding]) -> list[Finding]:
     return sorted(collapsed, key=lambda item: (-item.score, item.timestamp, item.id))
 
 
-def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None, root_process: dict[str, Any] | None = None) -> list[Finding]:
+def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust] | None = None, root_process: dict[str, Any] | None = None, *, read_files: bool = True) -> list[Finding]:
     findings: list[Finding] = []
     trust = trust or {}
     process_starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
@@ -570,7 +579,7 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
                 elif event.action == "process_access" and _is_high_risk_process_access(detail.get("granted_access")):
                     findings.append(finding(SPECS["SYSMON_PROCESS_ACCESS_SENSITIVE"], event, evidence=detail))
         elif event.category in {"registry", "persistence"} and event.action in {"create", "modify", "set", "enabled"}:
-            kind = persistence_kind(event.target or "", _registry_value_name(event))
+            kind = event_persistence_kind(event)
             if kind and not _is_uac_key(event.target):
                 findings.append(finding(SPECS["REG_PERSISTENCE"], event, evidence={"classification": kind, "detail": event.detail}))
         elif event.category == "service" and event.action == "create":
@@ -639,7 +648,7 @@ def evaluate_rules(events: list[NormalizedEvent], trust: dict[int, ProcessTrust]
             extension, funneled_rows = funnel
             findings.append(finding(SPECS["EXTENSION_FUNNELING"], anchor, target=extension, evidence={"new_extension": extension, "file_count": len(funneled_rows)}, event_ids=[row.id for row in funneled_rows]))
 
-        entropy = _high_entropy_rewrite_candidate(window)
+        entropy = _high_entropy_rewrite_candidate(window) if read_files else None
         if entropy:
             findings.append(finding(SPECS["HIGH_ENTROPY_REWRITE"], anchor, evidence=entropy, event_ids=window_ids))
 

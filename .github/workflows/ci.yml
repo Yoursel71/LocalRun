@@ -41,3 +41,4 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - run: dotnet test agent/LocalRun.Agent.Tests
+      - run: dotnet test agent/LocalRun.Runner.Tests

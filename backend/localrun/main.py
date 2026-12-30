@@ -26,6 +26,11 @@ from .detection.engine import analyze_with_cache_status, invalidate_analysis_cac
 from .ingest import parse_autoruns_csv, parse_fakenet_log, parse_pcap, parse_procmon_csv, parse_regshot_diff, parse_sysmon_evtx
 from .models import AgentSession, Analysis, LabContext, NormalizedEvent
 from .schemas import AgentEventBatch, AgentSessionStart, AgentSessionStop, AnalysisRead, EventRead, LabContextImport, RootProcessUpdate
+from .sandbox import routes as sandbox_routes
+from .sandbox.gateway import serve_guest
+from .sandbox.manager import RunManager, RunRefused
+from .sandbox.qemu import Image, QemuController
+from .sandbox.samples import sandbox_path
 from .seed import ensure_demo
 from .service import store_agent_events, store_analysis
 
@@ -58,10 +63,13 @@ def _parser_for(path: Path):
 async def lifespan(_app: FastAPI):
     init_db()
     ensure_demo()
+    runs: RunManager = _app.state.runs
+    runs.recover()
     yield
+    runs.shutdown()
 
 
-app = FastAPI(title="LocalRun API", version="0.4.0", description="Local telemetry and behavioral-analysis platform; never executes samples.", lifespan=lifespan)
+app = FastAPI(title="LocalRun API", version="0.5.0", description="Local telemetry and behavioral-analysis platform; samples only ever run inside the isolated virtual machine.", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -69,6 +77,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+app.state.runs = RunManager(QemuController(Image(sandbox_path() / "image")), gateway=lambda directory: serve_guest(app, directory / "agent.sock"))
 
 
 def _is_local_client(host: str | None) -> bool:
@@ -104,7 +115,12 @@ def get_db():
 Db = Annotated[Session, Depends(get_db)]
 
 
-def require_agent_token(request: Request, x_localrun_token: Annotated[str | None, Header()] = None) -> None:
+def require_agent_token(request: Request, x_localrun_token: Annotated[str | None, Header()] = None):
+    """Returns the sandbox run the caller belongs to, or None for an agent the user started."""
+    if active := request.app.state.runs.authorize(x_localrun_token):
+        return active
+    if request.scope.get("localrun.guest"):
+        raise HTTPException(401, "Invalid run token")
     expected = os.getenv("LOCALRUN_AGENT_TOKEN")
     if not expected:
         if _is_local_client(request.client.host if request.client else None):
@@ -114,7 +130,15 @@ def require_agent_token(request: Request, x_localrun_token: Annotated[str | None
         raise HTTPException(401, "Invalid agent token")
 
 
-AgentAuth = Annotated[None, Depends(require_agent_token)]
+AgentAuth = Annotated[object, Depends(require_agent_token)]
+
+
+def _own_session(auth, session_id: str) -> None:
+    if auth:
+        try:
+            app.state.runs.check_session(auth, session_id)
+        except RunRefused as exc:
+            raise HTTPException(403, str(exc)) from exc
 
 
 @app.get("/api/health")
@@ -133,12 +157,13 @@ def create_demo():
 
 
 @app.post("/api/agent/sessions", response_model=AnalysisRead)
-def start_agent_session(payload: AgentSessionStart, db: Db, _auth: AgentAuth):
+def start_agent_session(payload: AgentSessionStart, db: Db, auth: AgentAuth):
+    _own_session(auth, payload.session_id)
     existing = db.scalar(select(AgentSession).where(AgentSession.session_id == payload.session_id))
     if existing:
         return db.get(Analysis, existing.analysis_id)
     analysis = Analysis(
-        name=payload.name or f"Live capture · {payload.hostname or payload.session_id[:8]}",
+        name=(auth.file_name if auth else payload.name) or f"Live capture · {payload.hostname or payload.session_id[:8]}",
         source_name=f"native-agent:{payload.session_id}",
     )
     db.add(analysis)
@@ -150,11 +175,14 @@ def start_agent_session(payload: AgentSessionStart, db: Db, _auth: AgentAuth):
     ))
     db.commit()
     db.refresh(analysis)
+    if auth:
+        app.state.runs.session_started(auth, analysis.id)
     return analysis
 
 
 @app.post("/api/agent/events")
-def ingest_agent_events(payload: AgentEventBatch, db: Db, _auth: AgentAuth):
+def ingest_agent_events(payload: AgentEventBatch, db: Db, auth: AgentAuth):
+    _own_session(auth, payload.session_id)
     if any(event.session_id and event.session_id != payload.session_id for event in payload.events):
         raise HTTPException(422, "Event session_id does not match batch session_id")
     session = db.scalar(select(AgentSession).where(AgentSession.session_id == payload.session_id))
@@ -169,7 +197,8 @@ def ingest_agent_events(payload: AgentEventBatch, db: Db, _auth: AgentAuth):
 
 
 @app.post("/api/agent/sessions/{session_id}/stop")
-def stop_agent_session(session_id: str, payload: AgentSessionStop, db: Db, _auth: AgentAuth):
+def stop_agent_session(session_id: str, payload: AgentSessionStop, db: Db, auth: AgentAuth):
+    _own_session(auth, session_id)
     session = db.scalar(select(AgentSession).where(AgentSession.session_id == session_id))
     if not session:
         raise HTTPException(404, "Agent session not found")
@@ -564,6 +593,10 @@ def processes(analysis_id: int, db: Db):
     ).order_by(NormalizedEvent.timestamp)).all()
     return [{"pid": row.process_pid, "ppid": row.process_ppid, "name": row.process_name, "path": row.process_path, "command_line": row.target, "timestamp": row.timestamp} for row in rows]
 
+
+app.include_router(sandbox_routes.dashboard)
+app.include_router(sandbox_routes.live)
+app.include_router(sandbox_routes.guest)
 
 frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 

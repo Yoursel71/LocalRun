@@ -5,6 +5,7 @@ import tempfile
 
 _test_data = tempfile.mkdtemp(prefix="localrun-tests-")
 os.environ["LOCALRUN_DATA_DIR"] = _test_data
+os.environ["LOCALRUN_SANDBOX_DIR"] = os.path.join(_test_data, "sandbox")
 atexit.register(shutil.rmtree, _test_data, ignore_errors=True)
 
 # Starlette's TestClient reports its peer as "testclient", which is not a loopback address.

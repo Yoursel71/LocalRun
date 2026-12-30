@@ -90,7 +90,7 @@ export default function ProcessTreePanel({
     return [
       ...profiles,
       ...fallback
-        .filter((process) => !known.has(process.pid))
+        .filter((process) => process.pid && !known.has(process.pid)) // 0 is idle time, not a program
         .map(synthesize),
     ];
   }, [profiles, fallback]);

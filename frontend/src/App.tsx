@@ -23,6 +23,7 @@ import {
   LayoutDashboard,
   Layers3,
   Network,
+  Play,
   Radar,
   RefreshCw,
   Search,
@@ -47,6 +48,9 @@ import type {
   Process,
   ProcessProfileSummary,
   RootProcess,
+  RunScreens as Screens,
+  SandboxRun,
+  SandboxStatus,
   Severity,
   Story,
   Summary,
@@ -71,6 +75,9 @@ import { isRecording, maskDownload, setRecording } from "./recording";
 import ProcessTreePanel from "./components/ProcessTree";
 import ProcessDetailsPanel from "./components/ProcessDetails";
 import WhatHappened from "./components/WhatHappened";
+import NewAnalysis from "./components/NewAnalysis";
+import LiveRun, { runIsActive } from "./components/LiveRun";
+import RunScreens from "./components/RunScreens";
 import {
   CommandExecutionsPanel,
   GroupedFilePanel,
@@ -173,6 +180,10 @@ export default function App() {
     [categorySignals, setCategorySignals] = useState<CategorySignal[]>([]),
     [story, setStory] = useState<Story | null>(null),
     [showWindows, setShowWindows] = useState(false);
+  const [creating, setCreating] = useState(false),
+    [run, setRun] = useState<SandboxRun | null>(null),
+    [showLive, setShowLive] = useState(false),
+    [screens, setScreens] = useState<Screens | null>(null);
   const [view, setView] = useState<View>("overview"),
     [source, setSource] = useState("all"),
     [query, setQuery] = useState(""),
@@ -305,6 +316,71 @@ export default function App() {
       .catch((e) => setError(e.message));
   }, [analysisId, triageReload]);
 
+  // Pick a run up again after the page was reloaded.
+  useEffect(() => {
+    fetchJSON<SandboxStatus>(`${API}/sandbox`)
+      .then((status) =>
+        status.active_run
+          ? fetchJSON<SandboxRun>(`${API}/runs/${status.active_run}`)
+          : null,
+      )
+      .then((active) => {
+        if (active) {
+          setRun(active);
+          setShowLive(true);
+        }
+      })
+      .catch(() => {
+        // The sandbox answers only on this computer; reading results works without it.
+      });
+  }, []);
+
+  const runActive = !!run && runIsActive(run.state);
+  useEffect(() => {
+    if (!run?.id || !runActive) return;
+    const timer = window.setInterval(() => {
+      fetchJSON<SandboxRun>(`${API}/runs/${run.id}`)
+        .then(setRun)
+        .catch((e) => setError(e.message));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [run?.id, runActive]);
+
+  useEffect(() => {
+    if (!run?.analysis_id) return;
+    setAnalysisId(run.analysis_id);
+    fetchJSON<Analysis[]>(`${API}/analyses`)
+      .then(setAnalyses)
+      .catch((e) => setError(e.message));
+  }, [run?.analysis_id]);
+
+  // A finished run turns into the normal investigation view.
+  useEffect(() => {
+    if (run?.state !== "finished" || run.kind !== "analysis") return;
+    setRun(null);
+    setShowLive(false);
+    setView("overview");
+    setEventReload((value) => value + 1);
+    setSummaryReload((value) => value + 1);
+    setCaptureReload((value) => value + 1);
+    setLabReload((value) => value + 1);
+    setTriageReload((value) => value + 1);
+  }, [run?.state, run?.kind]);
+
+  useEffect(() => {
+    setScreens(null);
+    if (!analysisId) return;
+    let current = true;
+    fetchJSON<Screens>(`${API}/analyses/${analysisId}/run`)
+      .then((value) => current && setScreens(value))
+      .catch(() => {
+        // Not available from another computer.
+      });
+    return () => {
+      current = false;
+    };
+  }, [analysisId, run?.state]);
+
   useEffect(() => {
     if (!analysisId) return;
     const live = capture?.status === "capturing";
@@ -322,7 +398,7 @@ export default function App() {
     );
     const triageTimer = window.setInterval(
       () => setTriageReload((value) => value + 1),
-      live ? 12500 : 60000,
+      runActive ? 3000 : live ? 12500 : 60000,
     );
     return () => {
       clearInterval(eventTimer);
@@ -330,7 +406,7 @@ export default function App() {
       clearInterval(summaryTimer);
       clearInterval(triageTimer);
     };
-  }, [analysisId, capture?.status]);
+  }, [analysisId, capture?.status, runActive]);
 
   const visible = useMemo(() => {
     const needle = deferredQuery.trim().toLowerCase();
@@ -555,6 +631,7 @@ export default function App() {
     URL.revokeObjectURL(link.href);
   }
   function selectView(next: View) {
+    setShowLive(false);
     setView(next);
     setSelectedEvent(null);
   }
@@ -583,6 +660,7 @@ export default function App() {
             onOpenProcess={openProcess}
             onSelectEvent={setSelectedEvent}
           />
+          <RunScreens screens={screens} recording={recording} />
           {metrics}
           <VerdictPanel
             verdict={verdict}
@@ -810,6 +888,7 @@ export default function App() {
           />
           {windowsRow}
           <InvestigationTimeline
+            screens={recording ? null : screens}
             events={listEvents}
             findings={visibleFindings}
             severity={timelineSeverity}
@@ -833,6 +912,24 @@ export default function App() {
       </>
     );
   })();
+
+  const errorBanner = error && (
+          <div className="error-banner">
+            <Info size={15} />
+            {error}
+            <button
+              onClick={() => {
+                setEventReload((v) => v + 1);
+                setSummaryReload((v) => v + 1);
+                setCaptureReload((v) => v + 1);
+                setLabReload((v) => v + 1);
+                setTriageReload((v) => v + 1);
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        );
 
   return (
     <div className="app-shell">
@@ -897,7 +994,7 @@ export default function App() {
           <span>
             {health?.status === "ok" ? "LOCAL API ONLINE" : "API OFFLINE"}
           </span>
-          <b>v0.4</b>
+          <b>v0.5</b>
         </div>
       </aside>
       <main>
@@ -1023,8 +1120,13 @@ export default function App() {
               accept=".json"
               onChange={uploadContext}
             />
+            {run && !showLive && (
+              <button className="quiet-button live-button" onClick={() => setShowLive(true)}>
+                <CircleDot size={13} /> {runActive ? "Live run" : "Last run"}
+              </button>
+            )}
             <button
-              className="primary-button"
+              className="quiet-button import-button"
               disabled={uploading}
               onClick={() => logInput.current?.click()}
             >
@@ -1035,8 +1137,58 @@ export default function App() {
               )}{" "}
               {uploading ? "Importing" : "Import evidence"}
             </button>
+            <button
+              className="primary-button"
+              disabled={runActive}
+              onClick={() => setCreating(true)}
+            >
+              <Play size={14} /> New analysis
+            </button>
           </div>
         </header>
+        {creating && (
+          <NewAnalysis
+            onClose={() => setCreating(false)}
+            onStarted={(started) => {
+              setCreating(false);
+              setRun(started);
+              setShowLive(true);
+              if (started.kind === "analysis") setStory(null);
+            }}
+          />
+        )}
+        {run && showLive ? (
+          <>
+            {errorBanner}
+            <LiveRun
+              run={run}
+              story={run.analysis_id === analysisId ? story : null}
+              recording={recording}
+              onChange={setRun}
+              onError={setError}
+              onClose={() => {
+                setRun(null);
+                setShowLive(false);
+              }}
+              tree={
+                run.analysis_id && run.analysis_id === analysisId ? (
+                  <ProcessTreePanel
+                    variant="compact"
+                    profiles={profiles}
+                    fallback={processes}
+                    rootProcess={rootProcess}
+                    selectedPid={processPid}
+                    onSelect={setProcessPid}
+                    onMarkSample={markSample}
+                    showWindows={showWindows}
+                    onToggleWindows={toggleWindows}
+                  />
+                ) : null
+              }
+            />
+          </>
+        ) : (
+          <>
         <section className="case-hero">
           <div>
             <div className="eyebrow">
@@ -1075,23 +1227,7 @@ export default function App() {
           </div>
         </section>
         {view !== "overview" && metrics}
-        {error && (
-          <div className="error-banner">
-            <Info size={15} />
-            {error}
-            <button
-              onClick={() => {
-                setEventReload((v) => v + 1);
-                setSummaryReload((v) => v + 1);
-                setCaptureReload((v) => v + 1);
-                setLabReload((v) => v + 1);
-                setTriageReload((v) => v + 1);
-              }}
-            >
-              Retry
-            </button>
-          </div>
-        )}
+        {errorBanner}
         <section
           className={`workspace-grid ${selectedEvent ? "with-inspector" : ""}`}
         >
@@ -1124,6 +1260,8 @@ export default function App() {
             />
           )}
         </section>
+          </>
+        )}
       </main>
     </div>
   );
@@ -1365,12 +1503,14 @@ function RegistryTriage({
   );
 }
 function InvestigationTimeline({
+  screens,
   events,
   findings,
   severity,
   setSeverity,
   onSelect,
 }: {
+  screens: Screens | null;
   events: Event[];
   findings: Finding[];
   severity: Severity | "all";
@@ -1392,10 +1532,17 @@ function InvestigationTimeline({
             time: value.timestamp,
             value,
           })),
+        ...(screens?.run?.started_at ? screens.frames : []).map((offset) => ({
+          kind: "screen" as const,
+          time: new Date(
+            new Date(screens!.run!.started_at!).getTime() + offset,
+          ).toISOString(),
+          value: offset,
+        })),
       ]
         .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime())
         .slice(-MAX_RENDERED_EVENTS),
-    [events, findings, severity],
+    [events, findings, severity, screens],
   );
   return (
     <div className="panel investigation-timeline">
@@ -1422,7 +1569,21 @@ function InvestigationTimeline({
       </div>
       <div className="timeline-list">
         {items.map((item) =>
-          item.kind === "finding" ? (
+          item.kind === "screen" ? (
+            <div className="timeline-entry" key={`s-${item.value}`}>
+              <time>{formatTime(item.time)}</time>
+              <span className="event-type">desktop</span>
+              <div>
+                <strong>The screen changed</strong>
+                <img
+                  className="timeline-screen"
+                  loading="lazy"
+                  alt="Desktop of the virtual machine"
+                  src={`${API}/runs/${screens?.run?.id}/frames/${item.value}`}
+                />
+              </div>
+            </div>
+          ) : item.kind === "finding" ? (
             <div
               className="timeline-entry finding-entry"
               key={`f-${item.value.id}`}

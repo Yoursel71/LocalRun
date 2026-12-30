@@ -66,7 +66,13 @@ _SIGNED_APPS = {
     name: r"[a-z]:\\program files(?: \(x86\))?\\microsoft\\(?:edgeupdate|temp\\eu[^\\]+)\\(?:[\d.]+\\)?"
     for name in ("microsoftedgeupdate.exe", "microsoftedgeupdatecore.exe", "microsoftedgecomregistershellarm64.exe")
 }
-_KERNEL_PROCESSES = {"system", "registry", "memory compression", "secure system"}
+_KERNEL_PROCESSES = {"system", "registry", "memory compression", "memcompression", "secure system"}
+
+
+def _is_kernel_process(event: NormalizedEvent | None) -> bool:
+    """These have no image file, no user code, and only the kernel as their parent."""
+    return bool(event and (event.process_name or "").lower() in _KERNEL_PROCESSES and not has_directory(_clean(event.process_path))
+                and (event.process_pid == 4 or event.process_ppid in {0, 4}))
 
 
 def _clean(path: str | None) -> str:
@@ -101,9 +107,17 @@ def normal_windows_processes(
         _clean(event.target).lower() for event in events
         if event.category == "file" and event.action in {"create", "write", "modify", "rename"} and event.target
     }
+    def own_module(event: NormalizedEvent) -> bool:
+        """OneDrive lives in AppData and loads its own libraries from there. One that was
+        written during the capture is not taken for its own: that is how it gets abused."""
+        path, start = _clean(event.target).lower(), starts.get(event.process_pid or -1)
+        image = PureWindowsPath(_clean(start.process_path).lower()) if start else None
+        folder = _SIGNED_APPS.get(image.name) if image else None
+        return bool(folder and re.match(folder, path) and re.fullmatch(folder + re.escape(image.name), str(image)) and path not in replaced)
+
     foreign_module = {
         event.process_pid for event in events
-        if event.category == "image" and event.action == "load" and is_user_writable(event.target)
+        if event.category == "image" and event.action == "load" and is_user_writable(event.target) and not own_module(event)
     }
     tampered = foreign_module | sample_pids
     with_findings = {item.process_pid for item in findings}
@@ -121,7 +135,7 @@ def normal_windows_processes(
             return None
         path = _clean(event.process_path)
         if not has_directory(path):
-            if (event.process_name or "").lower() in _KERNEL_PROCESSES and (pid == 4 or event.process_ppid in {0, 4}):
+            if _is_kernel_process(event):
                 return {"location": "Windows kernel, no image file", "parent": "kernel", "signature": "not applicable"}
             return None
         name = PureWindowsPath(path).name.lower()
@@ -165,7 +179,7 @@ def normal_windows_processes(
 
     # csrss, services, and others touch processes all day. Such contact taints the target
     # only when its source is not itself a clean Windows process; taint then travels on.
-    injections = _injections(events)
+    injections = [(source, target) for source, target in _injections(events) if not _is_kernel_process(starts.get(target))]
     clean = {pid for pid in starts if identity(pid) is not None}
     while True:
         tainted = {target for source, target in injections if source not in clean} - tampered
@@ -189,6 +203,13 @@ _SERVICED_IMAGE = re.compile(
 )
 _DEFENDER_DRIVER = re.compile(r"\\programdata\\microsoft\\windows defender\\definition updates\\[^\\]+\\mpks?l?\w*\.sys$")
 _WINDOWS_TASK = re.compile(r"^\\?(?:microsoft\\(?:windows|office|edgeupdate)\\|microsoftedgeupdate|onedrive )")
+# The class names that Windows makes up for Store apps, always written by its own AppX service.
+_STORE_APP_CLASS = re.compile(r"_classes\\appx[0-9a-hjkmnp-tv-z]{32}\\shell\\open\\command$")
+# PowerShell writes and deletes this at every start to learn whether scripts may run.
+_POLICY_PROBE = re.compile(r"\\temp\\(__psscriptpolicytest_[a-z0-9]{8}\.[a-z0-9]{3}\.psm?1)$")
+# Start links ("aliases") of Store apps. 8wekyb3d8bbwe is Microsoft's own publisher number; the
+# package service writes each link twice, and only the second path says whose it is.
+_ALIAS = re.compile(r"\\appdata\\local\\microsoft\\windowsapps\\(?:backup\\)?(?:([^\\]+)\\)?([^\\]+\.exe)$")
 _SERVICING = {"system", "svchost", "tiworker", "trustedinstaller", "msmpeng", "mousocoreworker"} | {name[:-4] for name in _SIGNED_APPS}
 _WRITE_RULES = {"EXISTING_EXECUTABLE_MODIFIED", "FILE_TEMP_DROP", "FILE_TEMP_DLL", "FILE_APPDATA_DROP", "SCRIPT_CREATED", "EXECUTABLE_QUICK_DELETE"}
 _LOCATION_RULES = {"PROC_TEMP_EXEC", "PROC_APPDATA_EXEC", "PROC_USER_WRITABLE_EXEC", "USER_WRITABLE_NETWORK", "PROCESS_QUICK_NETWORK", "UNCOMMON_DEST_PORT", "REPEATED_DNS", "REGULAR_BEACON_INTERVAL", "DNS_NETWORK_CORRELATION"}
@@ -222,15 +243,27 @@ def suppress_windows_housekeeping(
         if event.category == "registry" and event.action == "create" and (name := _service_name(event.target)):
             new_services.add(name)
 
+    microsoft_aliases = {
+        (event.process_pid, match.group(2)) for event in events
+        if event.category == "file" and (match := _ALIAS.search(_clean(event.target).lower())) and (match.group(1) or "").endswith("_8wekyb3d8bbwe")
+    }
+    commands = " ".join((start.target or "").lower() for start in starts.values())
+
     def reason(item: Finding) -> str | None:
         path = _clean(item.target).lower()
+        if item.rule_id in _WRITE_RULES | {"DOUBLE_EXTENSION_FILE"} and _strip_exe((item.process_name or "").lower()) in {"powershell", "pwsh"} and (probe := _POLICY_PROBE.search(path)) and probe.group(1) not in commands:
+            return "PowerShell creates and deletes this test file at every start."
         trusted_actor = item.process_pid in trusted
         actor = _strip_exe((item.process_name or "").lower())
         before_sample = sample_start is None or item.timestamp < sample_start
         if item.rule_id in _WRITE_RULES and trusted_actor and actor in _SERVICING and (before_sample or _OS_AREA.match(path)):
             return "A verified Windows or Microsoft update process changed files that it maintains."
+        if item.rule_id in _WRITE_RULES and trusted_actor and actor == "svchost" and (alias := _ALIAS.search(path)) and (item.process_pid, alias.group(2)) in microsoft_aliases:
+            return "Windows updated the start link of a Microsoft Store app."
         if item.rule_id in {"SYSMON_REMOTE_THREAD", "SYSMON_PROCESS_ACCESS_SENSITIVE"} and trusted_actor:
             return "A verified Windows process manages other processes as part of its job."
+        if item.rule_id == "SYSMON_REMOTE_THREAD" and _is_kernel_process(starts.get(item.evidence.get("target_pid") or -1)):
+            return "The kernel started a thread of its own in one of its processes while this program was running."
         if item.rule_id in _LOCATION_RULES and trusted_actor:
             return "A Microsoft-signed program ran from the folder it is normally installed in."
         if item.rule_id in _LAUNCH_RULES and item.process_pid not in sample_pids:
@@ -246,6 +279,10 @@ def suppress_windows_housekeeping(
                 return "Windows updated the settings of a service that already existed."
             if kind == "Shell open command" and before_sample:
                 return "Windows registered a file type or link for an installed app."
+            if kind == "Shell open command" and actor == "svchost" and _STORE_APP_CLASS.search(path):
+                return "Windows registered a file type or link for an installed Store app."
+            if kind == "Shell open command" and actor == "securityhealthservice" and path.endswith(r"\software\classes\wdmam\shell\open\command"):
+                return "Windows Security registered its own link."
             if actor == "onedrive" and "onedrive" in f"{path} {item.evidence.get('detail') or ''}".lower():
                 return "OneDrive registered its own startup entry."
         if item.rule_id == "TASK_CREATED" and (item.process_pid is None or trusted_actor) and before_sample and _WINDOWS_TASK.match(path):

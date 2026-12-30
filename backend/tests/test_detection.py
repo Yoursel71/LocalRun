@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from localrun.db import SessionLocal
 from localrun.detection import analyze
 from localrun.main import app
-from localrun.models import NormalizedEvent
+from localrun.models import Analysis, NormalizedEvent, SandboxRun
 from localrun.schemas import EventCreate
 from localrun.service import store_analysis
 from localrun.yara import engine as yara_module
@@ -704,6 +704,25 @@ def test_high_entropy_rewrite_detected_from_real_sampled_files(tmp_path):
     assert {"MASS_FILE_MODIFICATION", "HIGH_ENTROPY_REWRITE"} <= rules
 
 
+def test_paths_from_the_sandbox_are_never_opened_on_this_computer(tmp_path, monkeypatch):
+    folder = tmp_path / "Documents"
+    folder.mkdir()
+    rows = [event(0, "process", "create", pid=1800, ppid=50, name="crypt.exe", path=r"C:\Users\analyst\AppData\Local\Temp\crypt.exe")]
+    for i in range(24):
+        path = folder / f"file{i}.exe"
+        path.write_bytes(bytes(range(256)) * 16)
+        rows.append(event(1 + i * 0.5, "file", "write", pid=1800, name="crypt.exe", target=str(path)))
+    analysis_id = create_analysis("sandbox-paths-fixture", rows)
+    with SessionLocal() as db:
+        db.add(SandboxRun(id="sandbox-paths", kind="analysis", state="complete", session_id="s", analysis_id=analysis_id, boot_id="b"))
+        db.commit()
+        real, opened = Path.open, []
+        monkeypatch.setattr(Path, "open", lambda self, *args, **options: opened.append(self) or real(self, *args, **options))
+        result = analyze(db, analysis_id)
+    assert not [path for path in opened if path.is_relative_to(tmp_path)]
+    assert "HIGH_ENTROPY_REWRITE" not in {item.rule_id for item in result.findings} and not result.yara_matches
+
+
 def test_compound_sample_produces_multiple_independent_category_signals():
     rows = [
         event(0, "process", "create", pid=1900, ppid=50, name="worm.exe", path=r"C:\Users\analyst\AppData\Local\Temp\worm.exe"),
@@ -821,3 +840,15 @@ def test_system_pid4_credential_store_access_is_not_flagged():
         result = analyze(db, analysis_id)
     rules = {item.rule_id for item in result.findings} | {item.rule_id for item in result.suppressed_findings}
     assert not any(rule_id.startswith("CRED_") for rule_id in rules)
+
+
+def test_a_reused_pid_does_not_replace_the_opened_file():
+    runner = event(0, "process", "create", pid=100, name="LocalRun.Runner.exe", path=r"C:\Program Files\LocalRun\LocalRun.Runner.exe", target="LocalRun.Runner.exe")
+    earlier = event(1, "process", "create", pid=896, ppid=600, name="dllhost.exe", path=r"C:\Windows\System32\dllhost.exe", target="dllhost.exe")
+    sample = event(2, "process", "create", pid=897, ppid=100, name="sample.exe", path=r"C:\Users\lab\Downloads\sample.exe", target="sample.exe")
+    later = event(9, "process", "create", pid=898, ppid=600, name="updater.exe", path=r"C:\Program Files\Updater\updater.exe", target="updater.exe")
+    analysis_id = create_analysis("reused-pid", [runner, earlier, sample, later])
+    with SessionLocal() as db:
+        db.get(Analysis, analysis_id).root_process_pid = 896  # all that the runner knows
+        db.commit()
+        assert analyze(db, analysis_id).root_process["name"] == "sample.exe"

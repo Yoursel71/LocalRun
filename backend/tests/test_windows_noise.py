@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi.testclient import TestClient
 
 from localrun.db import SessionLocal
@@ -177,3 +179,97 @@ def test_onedrive_look_alikes_are_not_excused():
         _id, result = result_for(f"noise-onedrive-{index}", idle_windows() + [process(10, 1000, 750, "OneDrive.exe", where, detail)])
         assert not profiles(result)[1000].windows_normal
         assert "PROC_APPDATA_EXEC" in {item.rule_id for item in result.findings}
+
+
+ONEDRIVE = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\OneDrive.exe"
+
+
+def onedrive_with(library: str, *before) -> set[str]:
+    rows = idle_windows() + [*before, process(10, 1000, 750, "OneDrive.exe", ONEDRIVE), event(11, "image", "load", pid=1000, name="OneDrive", target=library)]
+    _id, result = result_for("noise-onedrive-library", rows)
+    return {item.rule_id for item in result.findings}
+
+
+def test_onedrive_may_load_its_own_libraries_but_not_planted_ones():
+    own = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\26.1.0.1\FileSyncClient.dll"  # seen in a real Windows 11
+    assert not onedrive_with(own)
+    assert "PROC_APPDATA_EXEC" in onedrive_with(r"C:\Users\lab\AppData\Local\Temp\version.dll")
+    planted = r"C:\Users\lab\AppData\Local\Microsoft\OneDrive\version.dll"
+    assert "PROC_APPDATA_EXEC" in onedrive_with(planted, event(9, "file", "create", pid=750, name="explorer", target=planted))
+
+
+def test_store_app_registration_is_quiet_even_while_a_sample_runs():
+    sample = process(10, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)
+    def written(key: str, pid: int, name: str) -> set[str]:
+        row = event(12, "registry", "modify", pid=pid, name=name, target=rf"\REGISTRY\USER\S-1-5-21-1-2-3-1000_CLASSES\{key}\SHELL\OPEN\COMMAND", detail='{"value_name":"DelegateExecute"}')
+        _id, result = result_for("noise-appx", idle_windows() + [sample, row])
+        return {item.rule_id for item in result.findings if item.process_pid == pid}
+    store = "APPXWS790R9W5RBB9W3P8P4QB2N97S5H6PC3"
+    assert "REG_PERSISTENCE" not in written(store, 600, "svchost")
+    assert "REG_PERSISTENCE" in written(store, 1000, "sample")
+    assert "REG_PERSISTENCE" in written("txtfile", 600, "svchost")
+
+
+def test_kernel_threads_in_memory_compression_are_not_injection():
+    def thread(target: int, name: str): return event(12, "injection", "remote_thread", pid=1000, name="sample.exe", target=name, detail=json.dumps({"target_pid": target, "target_image": name}))
+    compression = event(.2, "process", "create", pid=90, ppid=4, name="MemCompression", path="MemCompression")
+    sample = process(10, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)
+    def found(*rows) -> set[str]:
+        _id, result = result_for("noise-memcompression", idle_windows() + [compression, sample, *rows])
+        return {item.rule_id for item in result.findings}
+    assert "SYSMON_REMOTE_THREAD" not in found(thread(90, "MemCompression"))
+    assert "SYSMON_REMOTE_THREAD" in found(thread(750, "explorer.exe"))
+    # The name alone excuses nothing: this one was started by the sample from a real file.
+    fake = process(11, 95, 1000, "MemCompression", r"C:\Users\lab\MemCompression", NO_EMBEDDED)
+    assert "SYSMON_REMOTE_THREAD" in found(fake, thread(95, "MemCompression"))
+
+
+def test_opening_a_run_key_is_not_an_autostart_entry():
+    key = r"\REGISTRY\MACHINE\Software\Microsoft\Windows\CurrentVersion\Run"
+    sample = process(10, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)
+    opened = [event(12, category, "create", pid=1000, name="sample", target=key, detail='{"value_name":"","etw_event":"Registry/Create"}') for category in ("registry", "persistence")]
+    _id, result = result_for("noise-run-opened", idle_windows() + [sample, *opened])
+    assert "REG_PERSISTENCE" not in {item.rule_id for item in result.findings}
+    written = event(13, "registry", "modify", pid=1000, name="sample", target=key, detail='{"value_name":"x","etw_event":"Registry/SetValue"}')
+    _id, result = result_for("noise-run-written", idle_windows() + [sample, *opened, written])
+    assert "REG_PERSISTENCE" in {item.rule_id for item in result.findings}
+
+
+def test_the_powershell_policy_probe_is_not_a_dropped_script():
+    temp = r"C:\Users\lab\AppData\Local\Temp"
+    probe = rf"{temp}\__PSScriptPolicyTest_54aev4et.en5.ps1"
+    shell = process(10, 1000, 750, "powershell.exe", rf"{SYSTEM32}\WindowsPowerShell\v1.0\powershell.exe", target="powershell -NoProfile")
+    _id, result = result_for("noise-policy-probe", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=probe)])
+    assert not {"FILE_TEMP_DROP", "SCRIPT_CREATED"} & {item.rule_id for item in result.findings}
+    # The random name can look like a picture that is really a script.
+    _id, result = result_for("noise-policy-probe-picture", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=rf"{temp}\__PSScriptPolicyTest_1ofhmm0t.png.ps1")])
+    assert not {"FILE_TEMP_DROP", "SCRIPT_CREATED", "DOUBLE_EXTENSION_FILE"} & {item.rule_id for item in result.findings}
+    # Any other script, or one with this name that is then run, stays visible.
+    _id, result = result_for("noise-real-script", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=rf"{temp}\stage.ps1")])
+    assert "SCRIPT_CREATED" in {item.rule_id for item in result.findings}
+    runs = process(12, 1001, 1000, "powershell.exe", rf"{SYSTEM32}\WindowsPowerShell\v1.0\powershell.exe", target=f"powershell -File {probe}")
+    _id, result = result_for("noise-probe-run", idle_windows() + [shell, event(11, "file", "create", pid=1000, name="powershell", target=probe), runs])
+    assert "SCRIPT_CREATED" in {item.rule_id for item in result.findings}
+
+
+def test_windows_security_registers_its_own_link():
+    rows = idle_windows() + [process(9, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED), process(10, 900, 500, "SecurityHealthService.exe")]
+    def write(at, pid, name, key): return event(at, "registry", "modify", pid=pid, name=name, target=rf"\REGISTRY\MACHINE\SOFTWARE\Classes\{key}\Shell\Open\Command", detail='{"value_name":"","etw_event":"Registry/SetValue"}')
+    _id, result = result_for("noise-security-link", rows + [write(11, 900, "SecurityHealthService", "WdMam")])
+    assert "REG_PERSISTENCE" not in {item.rule_id for item in result.findings}
+    for pid, name, key in ((900, "SecurityHealthService", "txtfile"), (1000, "sample", "WdMam")):
+        _id, result = result_for(f"noise-security-link-{pid}-{key}", rows + [write(11, pid, name, key)])
+        assert "REG_PERSISTENCE" in {item.rule_id for item in result.findings}
+
+
+def test_store_app_links_are_housekeeping_only_for_microsoft_apps():
+    links = r"C:\Users\lab\AppData\Local\Microsoft\WindowsApps"
+    rows = idle_windows() + [process(9, 1000, 750, "sample.exe", r"C:\Users\lab\Downloads\sample.exe", NO_EMBEDDED)]
+    def link(package, pid=600, name="svchost"): return [event(11, "file", "create", pid=pid, name=name, target=path) for path in (rf"{links}\olk.exe", rf"{links}\{package}\olk.exe")]
+    def drops(name, extra):
+        _id, result = result_for(name, rows + extra)
+        return {item.rule_id for item in result.findings} & {"FILE_APPDATA_DROP", "EXISTING_EXECUTABLE_MODIFIED"}
+    backup = event(12, "file", "write", pid=600, name="svchost", target=rf"{links}\Backup\Microsoft.OutlookForWindows_8wekyb3d8bbwe\olk.exe")
+    assert not drops("noise-store-link", [*link("Microsoft.OutlookForWindows_8wekyb3d8bbwe"), backup])
+    assert drops("noise-store-foreign", link("Someone.Else_abcdefghjkmnp"))
+    assert drops("noise-store-sample", link("Microsoft.OutlookForWindows_8wekyb3d8bbwe", 1000, "sample"))

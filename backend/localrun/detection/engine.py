@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from ..models import Analysis, NormalizedEvent
+from ..models import Analysis, NormalizedEvent, SandboxRun
 from ..yara import get_yara_engine
 from .behaviors import evaluate_behaviors, remote_access_findings
 from .baseline import BOOT_CHAIN, build_process_trust, is_browser, is_user_writable, suppress_background_findings
@@ -19,7 +19,7 @@ from .classification import CategorySignal, classify_categories
 from .correlations import build_chains, correlate
 from .models import BehaviorChain, Finding, ProcessRisk, Verdict
 from .profiles import ProcessProfile, build_process_profiles
-from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, persistence_kind, stable_id
+from .rules import HIGH_INTEREST_EXTENSIONS, evaluate_rules, event_persistence_kind, stable_id
 from .scoring import SEVERITY_ORDER, score_processes, score_verdict, severity_for_score
 from .story import Story, build_story
 from .windows_noise import normal_windows_processes, suppress_windows_housekeeping
@@ -143,7 +143,7 @@ def _ioc_rows(
         if event.dst_port: add("port", event.dst_port, event)
         if event.category == "process" and event.action == "create" and event.process_path and any(event.process_path.lower().endswith(ext) for ext in HIGH_INTEREST_EXTENSIONS):
             add("executable_path", event.process_path, event)
-        if event.category in {"registry", "persistence"} and event.target and persistence_kind(event.target):
+        if event.category in {"registry", "persistence"} and event.target and event_persistence_kind(event):
             add("registry_key", event.target, event)
     result = []
     yara_by_hash: dict[str, list[dict[str, Any]]] = {}
@@ -161,6 +161,11 @@ def _ioc_rows(
 def _root_context(events: list[NormalizedEvent], explicit_pid: int | None, trust: dict[int, Any], windows_pids: set[int]) -> tuple[dict[str, Any] | None, set[int]]:
     starts = {event.process_pid: event for event in events if event.category == "process" and event.action == "create" and event.process_pid}
     root_pid = explicit_pid if explicit_pid in starts else None
+    if explicit_pid and explicit_pid % 4 == 0:
+        # The agent numbers a later owner of the same PID +1, +2, +3. The sandbox runner knows
+        # only the PID; the process that it started itself is the one it means.
+        opened = (pid for pid in range(explicit_pid, explicit_pid + 4) if pid in starts and (parent := starts.get(starts[pid].process_ppid)) and (parent.process_name or "").lower() == "localrun.runner.exe")
+        root_pid = next(opened, root_pid)
     inferred = False
     if root_pid is None:
         candidates = []
@@ -305,9 +310,12 @@ def analyze_with_cache_status(db: Session, analysis_id: int) -> tuple[DetectionR
             if basis["parent"] != "parent not recorded" or basis["signature"] == "Microsoft signature valid"
         }
         root_process, sample_pids = _root_context(events, analysis.root_process_pid if analysis else None, trust, windows_pids)
-        yara_matches, yara_status = _scan_yara(events, sample_pids)
+        # In a sandbox run the paths belong to the guest, and the sample chooses them.
+        # Opening them here would read files of this computer that only share the name.
+        from_guest = db.scalar(select(SandboxRun.id).where(SandboxRun.analysis_id == analysis_id).limit(1)) is not None
+        yara_matches, yara_status = _scan_yara([] if from_guest else events, sample_pids)
         root_pid = root_process["pid"] if root_process else None
-        atomic = evaluate_rules(events, trust, root_process) + evaluate_behaviors(events, trust, sample_pids, windows_pids) + _yara_findings(yara_matches, events)
+        atomic = evaluate_rules(events, trust, root_process, read_files=not from_guest) + evaluate_behaviors(events, trust, sample_pids, windows_pids) + _yara_findings(yara_matches, events)
         all_findings, _ = correlate(events, atomic, root_pid)
         all_findings, housekeeping = suppress_windows_housekeeping(events, all_findings, trust, windows_pids, sample_pids, root_pid)
         findings, suppressed = suppress_background_findings(all_findings, trust, events, sample_pids)

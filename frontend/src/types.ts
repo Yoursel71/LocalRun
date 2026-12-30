@@ -502,3 +502,57 @@ export interface YaraStatus {
   rules_loaded: number;
   compilation_errors: { file: string; error: string }[];
 }
+
+export type RunState =
+  | "queued"
+  | "preparing"
+  | "testing_isolation"
+  | "running"
+  | "collecting"
+  | "finished"
+  | "failed"
+  | "cancelled";
+
+export interface IsolationResult {
+  name: string;
+  label: string;
+  passed: boolean;
+  detail: string | null;
+}
+
+export interface SandboxRun {
+  id: string;
+  kind: "analysis" | "self_test";
+  state: RunState;
+  analysis_id: number | null;
+  file_name: string | null;
+  sha256: string | null;
+  size: number | null;
+  duration: number;
+  isolation: IsolationResult[];
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  deadline_at: string | null;
+  finished_at: string | null;
+}
+
+export interface SandboxStatus {
+  ready: boolean;
+  can_submit: boolean;
+  reason: string | null;
+  steps: string[];
+  durations: number[];
+  active_run: string | null;
+  isolation: {
+    passed: boolean;
+    current: boolean;
+    checked_at: string | null;
+    checks: IsolationResult[];
+  };
+}
+
+export interface RunScreens {
+  run: SandboxRun | null;
+  frames: number[];
+}
